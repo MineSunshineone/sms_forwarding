@@ -61,7 +61,6 @@ bool parse_tlv_at(const std::vector<uint8_t>& data,
                   size_t& pos,
                   Tlv& out,
                   std::string& message);
-bool parse_tlv_list(const std::vector<uint8_t>& data, std::vector<Tlv>& out, std::string& message);
 bool parse_tlv_span(const std::vector<uint8_t>& data,
                     size_t end,
                     size_t& pos,

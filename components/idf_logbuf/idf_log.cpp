@@ -48,9 +48,7 @@ struct NoinitLogRing {
 static __NOINIT_ATTR NoinitLogRing s_prev_ring;
 static bool s_prev_ring_ready = false;   // 捕获完成前不写入，避免污染上一会话内容
 static std::string s_prev_log;           // 开机时提取出的上次日志(含头部说明)
-static bool s_prev_deferred_save = false;
-static bool s_prev_deferred_started = false;
-static bool s_prev_flash_load_tried = false;
+static bool s_prev_flash_load_done = false;  // 受 s_log_mutex 保护：仅在成功或确认无记录时置位
 
 // smsdata 为 640KB 独立 NVS 分区(短信留存也在用)，写入频率仅为每次异常复位一次
 static constexpr const char* PREV_NVS_PART = "smsdata";
@@ -148,35 +146,42 @@ static esp_err_t prev_log_prepare_nvs()
 }
 
 // 从 NVS 读上一次异常复位存下的日志(设备掉过电、RAM 镜像已丢时的兜底)
-static bool prev_log_load_from_nvs(std::string& out)
+// 返回 ESP_OK=读取成功；ESP_ERR_NVS_NOT_FOUND=确认无历史记录；其他=瞬时/存储错误(允许重试)
+static esp_err_t prev_log_load_from_nvs(std::string& out)
 {
-    if (prev_log_prepare_nvs() != ESP_OK) return false;
+    out.clear();
+    esp_err_t err = prev_log_prepare_nvs();
+    if (err != ESP_OK) return err;
     nvs_handle_t handle = 0;
-    if (nvs_open_from_partition(PREV_NVS_PART, PREV_NVS_NS, NVS_READONLY, &handle) != ESP_OK) {
-        return false;
-    }
+    err = nvs_open_from_partition(PREV_NVS_PART, PREV_NVS_NS, NVS_READONLY, &handle);
+    if (err != ESP_OK) return err;
     size_t len = 0;
-    bool ok = false;
-    if (nvs_get_blob(handle, PREV_NVS_KEY, nullptr, &len) == ESP_OK && len > 0 && len <= PREV_RING_SIZE + 1024) {
-        out.resize(len);
-        ok = nvs_get_blob(handle, PREV_NVS_KEY, &out[0], &len) == ESP_OK;
-        if (!ok) out.clear();
+    err = nvs_get_blob(handle, PREV_NVS_KEY, nullptr, &len);
+    if (err == ESP_OK) {
+        if (len == 0 || len > PREV_RING_SIZE + 1024) {
+            err = ESP_ERR_NVS_NOT_FOUND;
+        } else {
+            out.resize(len);
+            err = nvs_get_blob(handle, PREV_NVS_KEY, &out[0], &len);
+            if (err != ESP_OK) out.clear();
+        }
     }
     nvs_close(handle);
-    return ok;
+    return err;
 }
 
-static void prev_log_save_to_nvs(const std::string& text)
+static esp_err_t prev_log_save_to_nvs(const std::string& text)
 {
-    if (text.empty() || prev_log_prepare_nvs() != ESP_OK) return;
+    if (text.empty()) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = prev_log_prepare_nvs();
+    if (err != ESP_OK) return err;
     nvs_handle_t handle = 0;
-    if (nvs_open_from_partition(PREV_NVS_PART, PREV_NVS_NS, NVS_READWRITE, &handle) != ESP_OK) {
-        return;
-    }
-    if (nvs_set_blob(handle, PREV_NVS_KEY, text.data(), text.size()) == ESP_OK) {
-        nvs_commit(handle);
-    }
+    err = nvs_open_from_partition(PREV_NVS_PART, PREV_NVS_NS, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(handle, PREV_NVS_KEY, text.data(), text.size());
+    if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
+    return err;
 }
 
 static void prev_log_set(std::string text)
@@ -203,11 +208,13 @@ static void prev_log_deferred_task(void*)
     // 启动路径只做 RAM 捕获；异常复位后的 Flash 保存延后，避免卡在开机早期。
     vTaskDelay(pdMS_TO_TICKS(15000));
 
-    if (s_prev_deferred_save) {
-        std::string snapshot = prev_log_get();
-        if (!snapshot.empty()) {
-            prev_log_save_to_nvs(snapshot);
+    std::string snapshot = prev_log_get();
+    if (!snapshot.empty()) {
+        esp_err_t err = prev_log_save_to_nvs(snapshot);
+        if (err == ESP_OK) {
             idf_log_line("上次运行日志已后台保存到 Flash");
+        } else {
+            idf_logf("上次运行日志后台保存到 Flash 失败: %s", esp_err_to_name(err));
         }
     }
 
@@ -216,12 +223,8 @@ static void prev_log_deferred_task(void*)
 
 static void prev_log_start_deferred_save()
 {
-    s_prev_deferred_save = true;
-    if (s_prev_deferred_started) return;
-    s_prev_deferred_started = true;
     BaseType_t ok = xTaskCreate(prev_log_deferred_task, "prev_log_save", 6144, nullptr, 1, nullptr);
     if (ok != pdPASS) {
-        s_prev_deferred_started = false;
         idf_log_line("上次运行日志后台任务启动失败");
     }
 }
@@ -321,6 +324,7 @@ void idf_logf(const char* fmt, ...)
     va_start(ap, fmt);
     int ret = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (ret < 0) return;
     if (ret > static_cast<int>(LOG_LINE_MAX)) {
         // vsnprintf 截断可能落在多字节字符中间；退到 UTF-8 边界，避免输出乱码
         size_t end = LOG_LINE_MAX;
@@ -396,22 +400,33 @@ std::string idf_log_text_dump(void)
     return out;
 }
 
-bool idf_log_has_prev(void)
-{
-    return !prev_log_get().empty();
-}
-
 std::string idf_log_prev_dump(void)
 {
-    std::string out = prev_log_get();
-    if (!out.empty() || s_prev_flash_load_tried) return out;
+    ensure_init();
+    std::string out;
+    bool already_done = false;
+    if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        out = s_prev_log;
+        already_done = s_prev_flash_load_done;
+        xSemaphoreGive(s_log_mutex);
+    }
+    if (!out.empty() || already_done) return out;
 
-    s_prev_flash_load_tried = true;
     std::string saved;
-    if (prev_log_load_from_nvs(saved) && !saved.empty()) {
+    esp_err_t err = prev_log_load_from_nvs(saved);
+    if (err == ESP_OK && !saved.empty()) {
         out = "(本次启动未读取 Flash；以下是在用户请求时读取的最近一次异常复位日志)\n";
         out += saved;
-        prev_log_set(out);
+        if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            s_prev_log = out;
+            s_prev_flash_load_done = true;
+            xSemaphoreGive(s_log_mutex);
+        }
+    } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+        if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            s_prev_flash_load_done = true;
+            xSemaphoreGive(s_log_mutex);
+        }
     }
     return out;
 }

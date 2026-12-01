@@ -38,7 +38,6 @@ using idf_esim_internal::tag_is;
 struct ProfileIdentifier {
     std::vector<uint8_t> tag;
     std::vector<uint8_t> value;
-    std::string display;
 };
 
 static std::string lower_ascii(std::string value)
@@ -117,16 +116,6 @@ static bool parse_positive_int_token(const std::string& value, int& out)
     return true;
 }
 
-static std::string compact_digits(const std::string& value)
-{
-    std::string out;
-    out.reserve(value.size());
-    for (char ch : value) {
-        if (isdigit(static_cast<unsigned char>(ch))) out.push_back(ch);
-    }
-    return out;
-}
-
 static std::string gsm_bcd_decode(const std::vector<uint8_t>& value)
 {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -141,19 +130,36 @@ static std::string gsm_bcd_decode(const std::vector<uint8_t>& value)
     return out;
 }
 
-static bool gsm_bcd_encode(const std::string& digits, std::vector<uint8_t>& out)
+// 按 SGP.22 Tag 0x5A(固定 10 字节 swapped-nibble BCD)编码 ICCID；
+// 兼容含十六进制 A-F 的 ICCID(如中国移动卡，与 gsm_bcd_decode / idf_iccid.h 对称)
+static bool gsm_bcd_encode(const std::string& iccid, std::vector<uint8_t>& out)
 {
-    if (!all_digits(digits)) return false;
+    if (iccid.size() < 18 || iccid.size() > 20) return false;
     out.clear();
-    out.reserve((digits.size() + 1) / 2);
-    for (size_t i = 0; i < digits.size(); i += 2) {
-        uint8_t lo = static_cast<uint8_t>(digits[i] - '0');
-        uint8_t hi = (i + 1 < digits.size()) ? static_cast<uint8_t>(digits[i + 1] - '0') : 0x0F;
+    out.reserve(10);
+    for (size_t i = 0; i < iccid.size(); i += 2) {
+        int lo = hex_value(iccid[i]);
+        int hi = (i + 1 < iccid.size()) ? hex_value(iccid[i + 1]) : 0x0F;
+        if (lo < 0 || hi < 0) return false;
         out.push_back(static_cast<uint8_t>((hi << 4) | lo));
     }
     // SGP.22 中 ICCID(tag 5A) 固定 10 字节，不足时按 lpac 约定补 0xFF。
     while (out.size() < 10) out.push_back(0xFF);
-    return true;
+    return out.size() == 10;
+}
+
+static bool is_iccid_candidate(const std::string& value, bool require_iccid)
+{
+    if (value.size() < 18 || value.size() > 20) return false;
+    bool has_hex_letter = false;
+    for (char ch : value) {
+        int v = hex_value(ch);
+        if (v < 0) return false;
+        if (v >= 10) has_hex_letter = true;
+    }
+    if (require_iccid || !has_hex_letter) return true;
+    // 含 A-F 的 18..20 位十六进制串：以 ITU-T E.118 前缀 "89" 开头视为 ICCID，避免误判为 ISD-P AID
+    return value.size() >= 2 && value[0] == '8' && value[1] == '9';
 }
 
 static std::string eid_decode(const std::vector<uint8_t>& value)
@@ -711,16 +717,14 @@ static bool make_direct_identifier(const std::string& raw,
                                    std::string& message)
 {
     std::string value = idf_util_trim_copy(raw);
-    std::string digits = compact_digits(value);
-    if (digits.size() >= 18 && digits.size() <= 22 && digits.size() == value.size()) {
+    if (is_iccid_candidate(value, require_iccid)) {
         std::vector<uint8_t> bcd;
-        if (!gsm_bcd_encode(digits, bcd)) {
+        if (!gsm_bcd_encode(value, bcd)) {
             message = "ICCID 格式无效";
             return false;
         }
         out.tag = {0x5A};
         out.value = std::move(bcd);
-        out.display = digits;
         return true;
     }
     if (!require_iccid && value.size() >= 10 && value.size() <= 64 && is_hex_string(value)) {
@@ -728,10 +732,10 @@ static bool make_direct_identifier(const std::string& raw,
         if (hex_to_bytes(value, aid)) {
             out.tag = {0x4F};
             out.value = std::move(aid);
-            out.display = value;
             return true;
         }
     }
+    if (require_iccid) message = "ICCID 格式无效";
     return false;
 }
 
@@ -746,14 +750,19 @@ static bool profile_matches(const IdfEsimProfile& p, const std::string& id)
 }
 
 static bool identifier_from_profile(const IdfEsimProfile& profile,
+                                    bool require_iccid,
                                     ProfileIdentifier& out,
                                     std::string& message)
 {
-    if (profile.iccid.empty()) {
-        message = "目标 Profile 没有 ICCID，暂不能执行该操作";
-        return false;
+    if (!profile.iccid.empty()) {
+        return make_direct_identifier(profile.iccid, true, out, message);
     }
-    return make_direct_identifier(profile.iccid, true, out, message);
+    if (!require_iccid && !profile.isdpAid.empty()) {
+        return make_direct_identifier(profile.isdpAid, false, out, message);
+    }
+    message = require_iccid ? "目标 Profile 没有 ICCID，暂不能执行该操作"
+                            : "目标 Profile 缺少 ICCID 与 ISD-P AID";
+    return false;
 }
 
 static esp_err_t resolve_identifier(const std::string& raw,
@@ -765,7 +774,8 @@ static esp_err_t resolve_identifier(const std::string& raw,
         message = "Profile 标识为空";
         return ESP_ERR_INVALID_ARG;
     }
-    if (make_direct_identifier(raw, require_iccid, out, message)) return ESP_OK;
+    std::string direct_msg;
+    if (make_direct_identifier(raw, require_iccid, out, direct_msg)) return ESP_OK;
 
     std::vector<IdfEsimProfile> profiles;
     std::string list_msg;
@@ -789,7 +799,7 @@ static esp_err_t resolve_identifier(const std::string& raw,
         message = buf;
         return ESP_ERR_INVALID_ARG;
     }
-    if (hit) return identifier_from_profile(*hit, out, message) ? ESP_OK : ESP_FAIL;
+    if (hit) return identifier_from_profile(*hit, require_iccid, out, message) ? ESP_OK : ESP_FAIL;
     message = "未找到匹配的 eSIM Profile: " + idf_esim_mask_profile_id(raw);
     return ESP_ERR_NOT_FOUND;
 }
@@ -875,14 +885,16 @@ static esp_err_t profile_operation_once(const ProfileIdentifier& identifier,
     return ESP_OK;
 }
 
-// 等待模组重启(软/硬)完成：重启请求受理时 phase 立即变 powering，重启后完成短信/注册
-// 配置才进入 registering，此时 SIM 已就绪，可重新打开逻辑通道。
-static bool wait_modem_reset_done(uint32_t timeout_ms)
+// 等待模组重启(软/硬)完成：按 resetSeq 序号递增判定本次重启确实已执行并恢复 AT，
+// 避免在 modem_task 消费重置请求前的空窗期误将旧 phase 当作重启完成。
+static bool wait_modem_reset_done(uint32_t before_seq, uint32_t timeout_ms)
 {
     for (uint32_t waited = 0; waited < timeout_ms; waited += 1000) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         IdfModemStatus st = idf_modem_get_status();
-        if (st.atReady && st.phase != "powering" && st.phase != "at_ready") return true;
+        if (st.resetSeq != before_seq && st.atReady && st.phase != "powering" && st.phase != "at_ready") {
+            return true;
+        }
     }
     return false;
 }
@@ -900,8 +912,12 @@ static esp_err_t profile_operation(const std::string& raw, bool enable, std::str
         // 可跨 ESP 重启甚至 OTA 升级存活)。硬重启(断电)彻底清掉卡内会话后重试一次，
         // 免得用户反复点击都停在"卡工具包忙"
         idf_logf("eSIM 操作遇到 catBusy，硬重启模组复位 UICC 后重试");
-        idf_modem_request_reset(true);
-        if (!wait_modem_reset_done(90000)) {
+        uint32_t before_seq = idf_modem_get_status().resetSeq;
+        if (idf_modem_request_reset(true) != ESP_OK) {
+            message += "；无法发起模组硬重启，请稍后重试";
+            return ESP_FAIL;
+        }
+        if (!wait_modem_reset_done(before_seq, 90000)) {
             message += "；模组重启超时，请稍后重试";
             return ESP_FAIL;
         }
@@ -910,7 +926,12 @@ static esp_err_t profile_operation(const std::string& raw, bool enable, std::str
     if (err != ESP_OK) return err;
     // 启停结果已写入 eUICC，但当前 UICC 会话仍运行旧 Profile：必须复位 UICC(模组
     // 软重启)才真正生效。这一步就是 issue #17 里用户手动"重启+断电"的自动化。
-    idf_modem_request_reset(false);
+    esp_err_t reset_err = idf_modem_request_reset(false);
+    if (reset_err != ESP_OK) {
+        message = enable ? "eSIM Profile 已启用，但发起模组重启失败，请手动重启模组生效"
+                         : "eSIM Profile 已禁用，但发起模组重启失败，请手动重启模组生效";
+        return ESP_OK;
+    }
     message = enable ? "eSIM Profile 已启用，模组重启附着新卡中"
                      : "eSIM Profile 已禁用，模组重启生效中";
     return ESP_OK;
@@ -1010,8 +1031,7 @@ static esp_err_t set_profile_nickname(const std::string& raw,
     return ESP_FAIL;
 }
 
-// 下载 preflight 只验证 BF20/BF22，并把 BF20 原始对象留给当前认证任务；
-// 解析出的能力字段不离开本次卡侧会话，也不进入 Web 或长期 RAM 状态。
+// 下载 preflight 验证 BF20/BF22，检查卡片安装能力与剩余空间，并把 BF20 原始对象留给当前认证任务
 static esp_err_t read_lpa_preflight(EsimApduSession& session,
                                     std::vector<uint8_t>* raw_info1,
                                     std::string& message)
@@ -1028,6 +1048,13 @@ static esp_err_t read_lpa_preflight(EsimApduSession& session,
     err = session.exchange_store_data(make_empty_request(0x22), raw, message);
     if (err != ESP_OK) return err;
     if (!idf_esim_internal::parse_euicc_info2(raw, info2, message)) return ESP_FAIL;
+    idf_logf("eUICC preflight: SVN=%s, FW=%s, 可用存储=%uB",
+             info2.svn.c_str(), info2.firmwareVersion.c_str(),
+             static_cast<unsigned>(info2.freeNonVolatileMemory));
+    if (!info2.additionalProfile) {
+        message = "该 eUICC 未声明支持安装额外 Profile";
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     return ESP_OK;
 }
 
@@ -1054,9 +1081,34 @@ static esp_err_t read_lpa_auth_material(std::vector<uint8_t>& euicc_info1,
 }
 
 struct IdfEsimLpaBppSessionImpl {
-    std::unique_ptr<EsimOperationGuard> guard;
-    std::unique_ptr<EsimApduSession> session;
+    // 值成员天然保证构造先持 guard 再建 session、析构先关 session 再释 guard，避免多次堆分配
+    EsimOperationGuard guard;
+    EsimApduSession session{true};
 };
+
+// 零拷贝校验外层 2 字节 Tag 与完整 DER 边界后透传给 ES10b，避免为 16KB 证书对象构建整棵堆 TLV 树
+static esp_err_t invoke_es10_tagged_request(const std::vector<uint8_t>& request,
+                                            const uint8_t (&expected_tag)[2],
+                                            const char* name,
+                                            std::vector<uint8_t>& response,
+                                            std::string& safe_message)
+{
+    if (request.empty() || request.size() > 16U * 1024U) {
+        safe_message = std::string(name) + " 数据对象大小无效";
+        response.clear();
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t pos = 0;
+    idf_esim_internal::TlvSpan root;
+    if (!idf_esim_internal::parse_tlv_span(request, request.size(), pos, root, safe_message) ||
+        pos != request.size() ||
+        !idf_esim_internal::tag_is(request, root, expected_tag)) {
+        safe_message = std::string(name) + " 数据对象 tag 无效";
+        response.clear();
+        return ESP_ERR_INVALID_ARG;
+    }
+    return invoke_es10_raw(request, true, response, safe_message);
+}
 
 }  // namespace
 
@@ -1082,40 +1134,18 @@ esp_err_t idf_esim_lpa_authenticate_server(const std::vector<uint8_t>& request,
                                            std::vector<uint8_t>& response,
                                            std::string& safe_message)
 {
-    if (request.empty() || request.size() > 16U * 1024U) {
-        safe_message = "AuthenticateServer 数据对象大小无效";
-        response.clear();
-        return ESP_ERR_INVALID_SIZE;
-    }
     static constexpr uint8_t TAG_AUTHENTICATE_SERVER[] = {0xBF, 0x38};
-    Tlv request_tlv;
-    if (!parse_tlv(request, request_tlv, safe_message) ||
-        !tag_is(request_tlv, TAG_AUTHENTICATE_SERVER)) {
-        safe_message = "AuthenticateServer 数据对象 tag 无效";
-        response.clear();
-        return ESP_ERR_INVALID_ARG;
-    }
-    return invoke_es10_raw(request, true, response, safe_message);
+    return invoke_es10_tagged_request(request, TAG_AUTHENTICATE_SERVER,
+                                      "AuthenticateServer", response, safe_message);
 }
 
 esp_err_t idf_esim_lpa_prepare_download(const std::vector<uint8_t>& request,
                                         std::vector<uint8_t>& response,
                                         std::string& safe_message)
 {
-    if (request.empty() || request.size() > 16U * 1024U) {
-        safe_message = "PrepareDownload 数据对象大小无效";
-        response.clear();
-        return ESP_ERR_INVALID_SIZE;
-    }
     static constexpr uint8_t TAG_PREPARE_DOWNLOAD[] = {0xBF, 0x21};
-    Tlv request_tlv;
-    if (!parse_tlv(request, request_tlv, safe_message) ||
-        !tag_is(request_tlv, TAG_PREPARE_DOWNLOAD)) {
-        safe_message = "PrepareDownload 数据对象 tag 无效";
-        response.clear();
-        return ESP_ERR_INVALID_ARG;
-    }
-    return invoke_es10_raw(request, true, response, safe_message);
+    return invoke_es10_tagged_request(request, TAG_PREPARE_DOWNLOAD,
+                                      "PrepareDownload", response, safe_message);
 }
 
 esp_err_t idf_esim_lpa_retrieve_notifications(
@@ -1242,19 +1272,8 @@ esp_err_t IdfEsimLpaBppSession::begin_segment(std::string& safe_message)
         safe_message = "BPP segment 会话内存不足";
         return ESP_ERR_NO_MEM;
     }
-    impl->guard.reset(new (std::nothrow) EsimOperationGuard());
-    impl->session.reset(new (std::nothrow) EsimApduSession(true));
-    if (!impl->guard || !impl->session) {
-        impl->session.reset();
-        impl->guard.reset();
-        delete impl;
-        safe_message = "BPP segment 会话内存不足";
-        return ESP_ERR_NO_MEM;
-    }
-    esp_err_t err = impl->session->open(safe_message);
+    esp_err_t err = impl->session.open(safe_message);
     if (err != ESP_OK) {
-        impl->session.reset();
-        impl->guard.reset();
         delete impl;
         return err;
     }
@@ -1270,22 +1289,20 @@ esp_err_t IdfEsimLpaBppSession::write_block(const uint8_t* data,
                                             std::string& safe_message)
 {
     auto* impl = static_cast<IdfEsimLpaBppSessionImpl*>(impl_);
-    if (!impl || !impl->session) {
+    if (!impl) {
         safe_message = "BPP segment 会话未打开";
         response.clear();
         return ESP_ERR_INVALID_STATE;
     }
-    return impl->session->exchange_store_data_block(data, length, last, block_number,
-                                                    response, safe_message);
+    return impl->session.exchange_store_data_block(data, length, last, block_number,
+                                                   response, safe_message);
 }
 
 void IdfEsimLpaBppSession::close()
 {
     auto* impl = static_cast<IdfEsimLpaBppSessionImpl*>(impl_);
     if (!impl) return;
-    if (impl->session) impl->session->close();
-    impl->session.reset();
-    impl->guard.reset();
+    impl->session.close();
     delete impl;
     impl_ = nullptr;
 }
@@ -1341,23 +1358,36 @@ esp_err_t idf_esim_switch_profile(const std::string& identifier, std::string& me
         message = "切换前无法读取 Profile 列表: " + list_msg;
         return err;
     }
+    const IdfEsimProfile* hit = nullptr;
+    int matched = 0;
     for (const IdfEsimProfile& profile : profiles) {
         if (!profile_matches(profile, identifier)) continue;
-        if (profile.state == "enabled") {
-            std::string display_id = profile.iccid.empty() ? profile.isdpAid : profile.iccid;
+        ++matched;
+        if (!hit) hit = &profile;
+    }
+    if (matched > 1) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "该标识匹配到 %d 个 Profile，请改用完整 ICCID 指定", matched);
+        message = buf;
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (hit) {
+        if (hit->state == "enabled") {
+            std::string display_id = hit->iccid.empty() ? hit->isdpAid : hit->iccid;
             if (display_id.empty()) display_id = identifier;
             message = "目标 eSIM Profile 已经启用: " + idf_esim_mask_profile_id(display_id);
             return ESP_OK;
         }
         // 列表条目可能缺 ICCID(5A tag)，退回 ISD-P AID 启用
-        const std::string& enable_id = profile.iccid.empty() ? profile.isdpAid : profile.iccid;
-        if (enable_id.empty()) break;  // 两者都没有则走下面的直接标识兜底
-        err = idf_esim_enable_profile(enable_id, message);
-        if (err == ESP_OK) {
-            message = "已切换到 eSIM Profile: " + idf_esim_mask_profile_id(enable_id) +
-                      "，模组重启附着新卡中";
+        const std::string& enable_id = hit->iccid.empty() ? hit->isdpAid : hit->iccid;
+        if (!enable_id.empty()) {
+            err = idf_esim_enable_profile(enable_id, message);
+            if (err == ESP_OK) {
+                message = "已切换到 eSIM Profile: " + idf_esim_mask_profile_id(enable_id) +
+                          "，模组重启附着新卡中";
+            }
+            return err;
         }
-        return err;
     }
 
     // 用户填 ICCID/AID 时，列表里没有读到可匹配字段也尝试直接启用一次。

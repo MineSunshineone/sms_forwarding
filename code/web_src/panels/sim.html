@@ -114,7 +114,7 @@
         <div class="card">
           <div class="card-header">已保存的 WiFi<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto;" onclick="wifiScan()">扫描</button></div>
           <div class="card-body">
-            <div class="form-group"><label class="form-label">WiFi 发射功率</label><select class="form-select" name="wifiTxPowerQuarterDbm">%WIFI_TX_POWER_OPTIONS%</select><p class="form-hint">ESP32-C3 SuperMini 板载天线建议保持 8.5 dBm；更高功率只适合射频和天线质量可靠的硬件，20 dBm 可能导致认证不稳定。</p></div>
+            <div class="form-group"><label class="form-label">WiFi 发射功率</label><select class="form-select" name="wifiTxPowerQuarterDbm">%WIFI_TX_POWER_OPTIONS%</select><p class="form-hint">ESP32-C3 SuperMini 等紧凑板载天线建议保持 8.5 dBm；更高功率只适合射频和天线质量可靠的硬件，20 dBm 可能导致认证不稳定。</p></div>
             %WIFI_NETWORKS%
             <p class="form-hint">最多保存 5 组，重连时自动选择在场且信号最好的网络。点击网络展开编辑，密码留空保留原密码；添加、删除后需保存。保存不打断当前连接。</p>
             <button type="submit" class="btn btn-primary btn-block" style="margin-top:4px;">保存 WiFi 列表</button>
@@ -124,5 +124,3 @@
         </div>
       </div>
     </div>
-
-    <!-- ===== SMS (收 / 发) ===== -->

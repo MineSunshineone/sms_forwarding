@@ -337,7 +337,6 @@
     }
 
     /* 定时任务：统一任务卡片列表 */
-    .panel-toolbar { display: flex; justify-content: flex-end; margin-bottom: 14px; }
     #panel-keepalive .push-channel { padding: 16px; background: var(--canvas); border-color: var(--hairline); transition: none; }
     #panel-keepalive .push-channel-body .form-group { margin-bottom: 10px; }
     #panel-keepalive .sys-card .push-channel-header > label { cursor: default; }

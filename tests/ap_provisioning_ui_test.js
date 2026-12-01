@@ -65,7 +65,7 @@ function page({ host = 'existing-sms', deferInitial = false, failPoll = false, s
   await p.tick(1500);
   assert.equal(p.elements.saveBtn.textContent, '已连接');
   assert.match(p.elements.msg.textContent, /192\.168\.1\.50.*office-sms\.local/);
-  for (let i = 0; i < 15; i++) await p.tick(1000);
+  for (let i = 0; i < 20; i++) await p.tick(1000);
   assert.match(p.elements.msg.textContent, /热点已关闭.*192\.168\.1\.50.*office-sms\.local/);
 
   for (const host of ['-bad', 'bad-', 'with space', '中文', 'sms.local', 'x'.repeat(33)]) {

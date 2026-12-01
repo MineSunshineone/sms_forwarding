@@ -40,6 +40,7 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/md.h"
 #include "nvs.h"
+#include "sdkconfig.h"
 #include "web_assets.h"
 
 static const char* TAG = "idf_web";
@@ -147,6 +148,10 @@ static bool read_chip_temp(float& out)
         temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
         if (temperature_sensor_install(&cfg, &s_tsens) != ESP_OK ||
             temperature_sensor_enable(s_tsens) != ESP_OK) {
+            if (s_tsens) {
+                temperature_sensor_uninstall(s_tsens);
+                s_tsens = nullptr;
+            }
             s_tsens_failed = true;
             return false;
         }
@@ -462,13 +467,14 @@ static esp_err_t handle_status(httpd_req_t* req)
 
     snprintf(buf, sizeof(buf),
              "\"dataEnabled\":%s,\"emailEnabled\":%s,\"emailConfigured\":%s,"
-             "\"pushEnabled\":%s,\"pushEnabledCount\":%d,\"apMode\":%s,",
+             "\"pushEnabled\":%s,\"pushEnabledCount\":%d,\"apMode\":%s,\"wifiConnected\":%s,",
              cfg.dataEnabled ? "true" : "false",
              cfg.emailEnabled ? "true" : "false",
              cfg.emailConfigured ? "true" : "false",
              cfg.pushEnabled ? "true" : "false",
              cfg.pushEnabledCount,
-             wifi.apMode ? "true" : "false");
+             wifi.apMode ? "true" : "false",
+             wifi.staConnected ? "true" : "false");
     body += buf;
 
     json_prop(body, "ssid", wifi.staConnected ? wifi.ssid : wifi.apSsid); body += ",";
@@ -497,10 +503,17 @@ static esp_err_t handle_status(httpd_req_t* req)
     json_prop(body, "imei", modem.imei); body += ",";
     json_prop(body, "iccid", modem.iccid); body += ",";
     json_prop(body, "imsi", modem.imsi);
-    snprintf(buf, sizeof(buf), ",\"modemSampleRequested\":%lu,\"modemSampleCompleted\":%lu,\"modemSampleRunning\":%s",
+    snprintf(buf, sizeof(buf), ",\"modemSampleRequested\":%lu,\"modemSampleCompleted\":%lu,\"modemSampleRunning\":%s,",
              static_cast<unsigned long>(modem.sampleRequested),
              static_cast<unsigned long>(modem.sampleCompleted), modem.sampleRunning ? "true" : "false");
     body += buf;
+#if CONFIG_IDF_TARGET_ESP32S3
+    json_prop(body, "chipModel", "ESP32-S3");
+#elif CONFIG_IDF_TARGET_ESP32C3
+    json_prop(body, "chipModel", "ESP32-C3");
+#else
+    json_prop(body, "chipModel", CONFIG_IDF_TARGET);
+#endif
     float temp = 0;
     if (read_chip_temp(temp)) {
         snprintf(buf, sizeof(buf), ",\"chipTemp\":%.1f}", static_cast<double>(temp));
@@ -536,13 +549,10 @@ static esp_err_t send_config_json(httpd_req_t* req)
     json_prop(body, "numberBlackList", cfg.numberBlackList); body += ",";
     json_prop(body, "forwardRules", cfg.forwardRules); body += ",";
     snprintf(buf, sizeof(buf),
-             "\"emailEnabled\":%s,\"emailConfigured\":%s,\"pushEnabled\":%s,"
-             "\"pushEnabledCount\":%d,\"modemReady\":%s,\"inboxMax\":50,",
+             "\"emailEnabled\":%s,\"emailConfigured\":%s,\"pushEnabled\":%s,",
              cfg.emailEnabled ? "true" : "false",
-              cfg.emailConfigured ? "true" : "false",
-              cfg.pushEnabled ? "true" : "false",
-              cfg.pushEnabledCount,
-              idf_modem_get_status().modemReady ? "true" : "false");
+             cfg.emailConfigured ? "true" : "false",
+             cfg.pushEnabled ? "true" : "false");
     body += buf;
     json_prop(body, "ntpServer", cfg.ntpServer); body += ",";
     json_prop(body, "mdnsHost", cfg.mdnsHost); body += ",";
@@ -562,7 +572,6 @@ static esp_err_t send_config_json(httpd_req_t* req)
     json_prop(body, "apn", cfg.apn); body += ",";
     json_prop(body, "phoneNumber", cfg.phoneNumber); body += ",";
     json_prop(body, "operatorPlmn", cfg.operatorPlmn); body += ",";
-    json_prop(body, "kaProfile", cfg.kaProfile); body += ",";
     body += "\"netLedEnabled\":";
     body += cfg.netLedEnabled ? "true" : "false";
     body += ",";
@@ -618,19 +627,7 @@ static esp_err_t send_config_json(httpd_req_t* req)
         json_prop(body, "customBody", ch.customBody);
         body += "}";
     }
-    {
-        uint64_t up_s = esp_timer_get_time() / 1000000ULL;
-        unsigned days = static_cast<unsigned>(up_s / 86400ULL);
-        unsigned hours = static_cast<unsigned>((up_s / 3600ULL) % 24ULL);
-        unsigned mins = static_cast<unsigned>((up_s / 60ULL) % 60ULL);
-        char up_buf[64];
-        if (days > 0) snprintf(up_buf, sizeof(up_buf), "%u天%u小时%u分", days, hours, mins);
-        else if (hours > 0) snprintf(up_buf, sizeof(up_buf), "%u小时%u分", hours, mins);
-        else snprintf(up_buf, sizeof(up_buf), "%u分钟", mins);
-        body += "],\"uptimeText\":\"";
-        body += up_buf;
-        body += "\"}";
-    }
+    body += "]}";
     return httpd_resp_send(req, body.c_str(), body.size());
 }
 
@@ -2150,7 +2147,12 @@ static esp_err_t handle_delete_message(httpd_req_t* req)
     if (!check_auth(req)) return ESP_OK;
     if (!check_csrf(req)) return ESP_OK;
     uint32_t id = 0;
-    bool ok = query_u32(req, "id", id) && idf_inbox_delete(id);
+    std::string box;
+    get_query_param(req, "box", box);
+    bool ok = false;
+    if (query_u32(req, "id", id)) {
+        ok = (box == "sent") ? idf_sent_delete(id) : idf_inbox_delete(id);
+    }
     set_json_no_cache(req);
     return httpd_resp_sendstr(req, ok
         ? "{\"success\":true,\"message\":\"已删除\"}"
@@ -2168,7 +2170,11 @@ static esp_err_t handle_resend_message(httpd_req_t* req)
     if (!found) {
         return httpd_resp_sendstr(req, "{\"success\":false,\"message\":\"未找到该短信\"}");
     }
+    // 入队前先置为待转发态（入队失败则回滚），避免 push_task 立即处理完后状态被覆写回 pending
+    const IdfInboxStatus prev_status = entry.status;
+    idf_inbox_set_status(entry.id, IDF_INBOX_PENDING);
     bool ok = idf_push_enqueue_forward(entry.sender.c_str(), entry.text.c_str(), entry.ts.c_str(), entry.id);
+    if (!ok) idf_inbox_set_status(entry.id, prev_status);
     idf_logf("网页手动重发短信 id=%u: %s", static_cast<unsigned>(id), ok ? "已入队" : "入队失败");
     return httpd_resp_sendstr(req, ok
         ? "{\"success\":true,\"message\":\"已重新入队转发\"}"
@@ -4001,6 +4007,9 @@ esp_err_t idf_web_start(void)
     config.keep_alive_idle = 15;      // 空闲 15s 后开始探测
     config.keep_alive_interval = 3;   // 每 3s 一次
     config.keep_alive_count = 3;      // 3 次无响应即断开
+    // 显式收发超时：避免异常半开/慢速客户端长期拖死单线程 httpd，同时兼顾 OTA 分块上传
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {

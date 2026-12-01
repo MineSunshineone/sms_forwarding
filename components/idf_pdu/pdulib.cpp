@@ -470,16 +470,19 @@ int PDU::pdu_to_ucs2(const char *pdu, int length, unsigned short *ucs2)
   return indexOut;
 }
 
-int PDU::convert_7bit_to_unicode(unsigned char *gsm7bit, int length, char *unicode)
+int PDU::convert_7bit_to_unicode(unsigned char *gsm7bit, int length, char *unicode, int maxOutLen)
 {
   int r;
   int w;
+
+  if (!unicode || maxOutLen <= 0)
+    return 0;
 
   w = 0;
   for (r = 0; r < length; r++)
   {
     // check for buffer overflow
-    if (w + 4 >= generalWorkBuffLength) {
+    if (w + 4 >= maxOutLen) {
       overFlow = true;
       unicode[w] = 0;  // add end marker
       return w;
@@ -556,59 +559,47 @@ int PDU::convert_7bit_to_unicode(unsigned char *gsm7bit, int length, char *unico
   return w;
 }
 
-int PDU::pduGsm7_to_unicode(const char *pdu, int numSeptets, char *unicode, int firstchar)
+int PDU::pduGsm7_to_unicode(const char *pdu, int totalSeptets, int skipSeptets, char *unicode, int maxOutLen)
 {
-  if (numSeptets <= 0)
+  if (!unicode || maxOutLen <= 0)
+    return 0;
+  if (totalSeptets <= 0 || skipSeptets < 0 || skipSeptets >= totalSeptets)
   {
     *unicode = 0;
     return 0;
   }
-  if (numSeptets > MAX_SMS_LENGTH_7BIT)
+  if (totalSeptets > MAX_SMS_LENGTH_7BIT)
   {
     overFlow = true;
     *unicode = 0;
     return 0;
   }
-  int r;
-  int w;
-  int length;
-  unsigned char gsm7bit[(numSeptets * 8) / 7];
-  // first decompress the 7-bit characters into octets
-
-  w = 0;
-  int index = 0; // index into the string
-  int ovflow = 0;  
-// firstchar >= 0 表示它取自 UDH 尾随字节，插入缓冲头部(Issues #28,30)。
-// 0('@')也是合法首字符，判断依据是 >=0 而非 !=0
-  if (firstchar >= 0)
+  unsigned char gsm7bit[MAX_SMS_LENGTH_7BIT];
+  int w = 0;
+  for (int r = 0; w < totalSeptets; r++)
   {
-    gsm7bit[w++] = static_cast<unsigned char>(firstchar & 0x7F);
-  }
-
-  for (r = 0; w < numSeptets; r++)
-  {
-    index = r * 2;
-    if (r % 7 == 0)
+    const int index = r * 2;
+    const int mod = r % 7;
+    if (mod == 0)
     {
-      gsm7bit[w++] = (gethex(&pdu[index]) << 0) & 0x7F;
+      gsm7bit[w++] = gethex(&pdu[index]) & 0x7F;
     }
-    else if (r % 7 == 6)
+    else if (mod == 6)
     {
-      gsm7bit[w++] = ((gethex(&pdu[index]) << 6) | (gethex(&pdu[index - 2]) >> 2)) & 0x7F;
-      if (w < numSeptets) // Issue 33
-        gsm7bit[w++] = (gethex(&pdu[index]) >> 1) & 0x7F;
-      if (w >= numSeptets)
-        break;
-      ovflow++;
+      const unsigned char cur = gethex(&pdu[index]);
+      const unsigned char prev = gethex(&pdu[index - 2]);
+      gsm7bit[w++] = ((cur << 6) | (prev >> 2)) & 0x7F;
+      if (w < totalSeptets)
+        gsm7bit[w++] = (cur >> 1) & 0x7F;
     }
     else
     {
-      gsm7bit[w++] = ((gethex(&pdu[index]) << (r % 7)) | (gethex(&pdu[index - 2]) >> (7 + 1 - (r % 7)))) & 0x7F;
+      const unsigned char cur = gethex(&pdu[index]);
+      const unsigned char prev = gethex(&pdu[index - 2]);
+      gsm7bit[w++] = ((cur << mod) | (prev >> (8 - mod))) & 0x7F;
     }
   }
-  length = convert_7bit_to_unicode(gsm7bit, w /*- ovflow*/, unicode);
-
-  return length;
+  return convert_7bit_to_unicode(gsm7bit + skipSeptets, w - skipSeptets, unicode, maxOutLen);
 }
 
 /*
@@ -617,22 +608,82 @@ int PDU::pduGsm7_to_unicode(const char *pdu, int numSeptets, char *unicode, int 
 */
 extern bool SPstart;  // 定义在下方 ucs2_to_utf8 附近
 
+namespace {
+enum class DcsKind {
+  Gsm7,
+  Octet8,
+  Ucs2,
+  Compressed,
+  Unknown,
+};
+
+// 按 3GPP TS 23.038 第 4 节解析 TP-DCS，区分编码字母表、压缩位与消息类别(Class 0..3)
+static DcsKind classify_dcs(unsigned char dcs, int &msgClass)
+{
+  msgClass = -1;
+  const unsigned char group = (dcs >> 4) & 0x0F;
+  if (group <= 0x07) {
+    // 00xx: 通用数据编码；01xx: 自动删除组(与 00xx 位布局一致)
+    if ((dcs & 0x20) != 0) return DcsKind::Compressed;
+    if ((dcs & 0x10) != 0) msgClass = dcs & 0x03;
+    switch ((dcs >> 2) & 0x03) {
+      case 0: return DcsKind::Gsm7;
+      case 1: return DcsKind::Octet8;
+      case 2: return DcsKind::Ucs2;
+      default: return DcsKind::Gsm7;  // TS 23.038 规定保留值按默认 7-bit 处理
+    }
+  }
+  if (group == 0x0C || group == 0x0D) {
+    // MWI(语音/消息等待指示): 7-bit 字母表
+    return DcsKind::Gsm7;
+  }
+  if (group == 0x0E) {
+    // MWI(存储消息): UCS-2 字母表
+    return DcsKind::Ucs2;
+  }
+  if (group == 0x0F) {
+    // 1111: 数据编码 / 消息类别(如 CMCC SIM OTA 常见 0xF6 = 8-bit Class 2)
+    msgClass = dcs & 0x03;
+    return (dcs & 0x04) ? DcsKind::Octet8 : DcsKind::Gsm7;
+  }
+  // 0x08..0x0B: 保留编码组
+  return DcsKind::Unknown;
+}
+}  // namespace
+
 bool PDU::decodePDU(const char *pdu)
 {
+  return decodePDUEx(pdu, nullptr) == DECODE_OK;
+}
+
+eDecodeStatus PDU::decodePDUEx(const char *pdu, PduMeta *meta)
+{
+  PduMeta localMeta;
+  auto finish = [&](eDecodeStatus st, const char *reason = nullptr) -> eDecodeStatus {
+    localMeta.skipReason = reason;
+    if (meta) *meta = localMeta;
+    return st;
+  };
+
   if (!pdu || !generalWorkBuff)
-    return false;
+    return finish(DECODE_MALFORMED);
   // 代理对状态是文件级全局：上一条畸形 UCS2 短信(以孤立高位代理结尾)会把
   // SPstart 遗留为 true，吞掉下一条短信的首字符。每条消息解码前复位。
   SPstart = false;
-  bool rc = true;
   int index = 0;
   int outindex = 0;
-  int i, dcs, /*pid,*/ tpdu;
+  int i, dcs, pid, tpdu;
   bool udhPresent;
-  int udhfollower = -1;  // -1=无 UDH 尾随字符；0 是合法的 '@'
 
   unsigned char X;
   const size_t pduHexLen = strlen(pdu);
+  if (pduHexLen < 2 || (pduHexLen & 1) != 0)
+    return finish(DECODE_MALFORMED);
+  for (size_t k = 0; k < pduHexLen; ++k) {
+    if (!isxdigit(static_cast<unsigned char>(pdu[k])))
+      return finish(DECODE_MALFORMED);
+  }
+
   auto canRead = [&](int pos, size_t hexChars) -> bool {
     if (pos < 0) return false;
     size_t p = static_cast<size_t>(pos);
@@ -647,11 +698,15 @@ bool PDU::decodePDU(const char *pdu)
   // 每次解码前清空分段信息：带非 concat UDH 的短信(WAP push/端口寻址等)不会走
   // concat 分支，若不清空会残留上一条的 ref/part/total，把无关短信误并入长短信槽位
   memset(concatInfo, 0, sizeof(concatInfo));
+  *generalWorkBuff = 0;
+  *addressBuff = 0;
+  *tsbuff = 0;
+
   if (!readHex(0, X))
-    return false;
+    return finish(DECODE_MALFORMED);
   int scaOctets = X;
   if (!canRead(2, static_cast<size_t>(scaOctets) * 2))
-    return false;
+    return finish(DECODE_MALFORMED);
   if (scaOctets == 0)
   {
     *scabuffin = 0;
@@ -661,195 +716,183 @@ bool PDU::decodePDU(const char *pdu)
   {
     i = decodeAddress(pdu, scabuffin, OCTETS);
     if (i < 0) // issue 47
-    {
-      return false;
-    }
+      return finish(DECODE_MALFORMED);
     index = 2 + scaOctets * 2; // skip over SCA length and content
   }
+
   if (!readHex(index, X))
-    return false;
+    return finish(DECODE_MALFORMED);
   tpdu = X;
+  localMeta.mti = tpdu & 0x03;
   index += 2; // skip over tpdu
-  udhPresent = tpdu & (1 << PDU_UDHI);
+  if (localMeta.mti != PDU_SMS_DELIVER)
+  {
+    // 非 SMS-DELIVER(如状态报告 MTI=2、已发短信 MTI=1)结构不同，视为非文本控制 PDU
+    const char *reason = (localMeta.mti == 2) ? "状态报告(SMS-STATUS-REPORT)" : "非接收短信(TP-MTI)";
+    return finish(DECODE_NON_TEXT, reason);
+  }
+
+  udhPresent = (tpdu & (1 << PDU_UDHI)) != 0;
   if (!readHex(index, X))
-    return false;
+    return finish(DECODE_MALFORMED);
   size_t addressHexChars = 4 + ((static_cast<size_t>(X) + 1) / 2) * 2;
   if (!canRead(index, addressHexChars))
-    return false;
+    return finish(DECODE_MALFORMED);
   i = decodeAddress(&pdu[index], addressBuff, NIBBLES);
   if (i < 0)  // error 47
-    return false;
+    return finish(DECODE_MALFORMED);
   index += static_cast<int>(addressHexChars); // skip over sender number length & atn
-  // pid = gethex(&pdu[index]); // TP-PID
+
   if (!canRead(index, 2 + 2 + 14 + 2))
-    return false;
-  index += 2;                // skip over PID
+    return finish(DECODE_MALFORMED);
   if (!readHex(index, X))
-    return false;
-  dcs = X; // data coding system
+    return finish(DECODE_MALFORMED);
+  pid = X;
+  localMeta.pid = pid;
   index += 2;
+  if (!readHex(index, X))
+    return finish(DECODE_MALFORMED);
+  dcs = X; // data coding scheme
+  localMeta.dcs = dcs;
+  index += 2;
+
   // decode SCTS timestamp
   outindex = 0;
   for (i = 0; i < 7; i++)
   {
     if (!readHex(index, X))
-      return false;
+      return finish(DECODE_MALFORMED);
     index += 2;
     tsbuff[outindex++] = (X & 0xf) + 0x30;
     tsbuff[outindex++] = (X >> 4) + 0x30;
   }
   tsbuff[outindex] = 0;
-  // decode the actual data
+
+  // decode the actual user data
   if (!readHex(index, X))
-    return false;
+    return finish(DECODE_MALFORMED);
   int dulength = X;
   index += 2;
+
+  int msgClass = -1;
+  const DcsKind dcsKind = classify_dcs(static_cast<unsigned char>(dcs), msgClass);
+  localMeta.msgClass = msgClass;
+
   size_t userDataOctets = 0;
-  switch (dcs & DCS_ALPHABET_MASK)
-  {
-  case DCS_7BIT_ALPHABET_MASK:
-    if (dulength > MAX_SMS_LENGTH_7BIT) return false;
+  if (dcsKind == DcsKind::Gsm7) {
+    if (dulength > MAX_SMS_LENGTH_7BIT)
+      return finish(DECODE_MALFORMED);
     userDataOctets = (static_cast<size_t>(dulength) * 7 + 7) / 8;
-    break;
-  case DCS_8BIT_ALPHABET_MASK:
-  case DCS_16BIT_ALPHABET_MASK:
-    if (dulength > MAX_NUMBER_OCTETS) return false;
+  } else {
+    // 8-bit / UCS-2 / Compressed / Unknown 均按字节计 UDL(≤140)
+    if (dulength > MAX_NUMBER_OCTETS)
+      return finish(DECODE_MALFORMED);
     userDataOctets = static_cast<size_t>(dulength);
-    break;
-  default:
-    return false;
   }
   if (!canRead(index, userDataOctets * 2))
-    return false;
-  const int userDataEnd = index + static_cast<int>(userDataOctets * 2);
-  int utflength = 0, utfoffset;
-  unsigned short ucs2;
-  *generalWorkBuff = 0;
+    return finish(DECODE_MALFORMED);
+
+  const int userDataStart = index;
+  if (udhPresent && userDataOctets >= 1 && readHex(userDataStart, X)) {
+    localMeta.udhl = X;
+  }
+
+  // 在确认整帧字节完整后，先拦截明确的非文本控制/二进制短信(如 CMCC SIM OTA 0xF6/PID=0x7F)
+  if (pid == 0x7F) {
+    return finish(DECODE_NON_TEXT, "SIM卡数据下载(PID=0x7F)");
+  }
+  if (dcsKind == DcsKind::Octet8) {
+    return finish(DECODE_NON_TEXT,
+                  msgClass == 2 ? "SIM卡数据短信(Class2/8-bit)" : "8-bit二进制数据短信");
+  }
+  if (dcsKind == DcsKind::Compressed) {
+    return finish(DECODE_NON_TEXT, "压缩编码短信");
+  }
+  if (dcsKind == DcsKind::Unknown) {
+    return finish(DECODE_NON_TEXT, "保留DCS编码");
+  }
+
+  size_t udhTotalOctets = 0;
   if (udhPresent)
   {
-    if (!readHex(index, X))
-      return false;
-    int udhlength = X;
-    index += 2;
-    if (static_cast<size_t>(udhlength) + 1 > userDataOctets)
-      return false;
-    switch (udhlength)
-    {
-    default:
-      index += udhlength * 2;
-      if ((dcs & DCS_ALPHABET_MASK) == DCS_7BIT_ALPHABET_MASK)
-        dulength -= ((udhlength + 1) * 8 + 6) / 7;
-      else
-        dulength -= (udhlength + 1);
-      break; // skip over it
-      // return false;
-    case 5:
-    case 6:
-      if (!readHex(index, X))
-        return false;
-      int iei = X;
-      index += 2;
-      if (!readHex(index, X))
-        return false;
-      int ieilength = X;
-      index += 2;
-      if ((udhlength == 5 && iei == 0 && ieilength == 3) || (udhlength == 6 && iei == 8 && ieilength == 4))
-      {
-        if (!readHex(index, X))
-          return false;
-        concatInfo[0] = X;
-        index += 2; // skip 8 bits of CSMS ref
-        if (udhlength == 6)
-        { // get lo byte of ref number, have already goy hi byte
-          unsigned char lo = 0;
-          if (!readHex(index, lo))
-            return false;
-          concatInfo[0] <<= 8;
-          concatInfo[0] += lo;
-          index += 2;
-        }
-        if (!readHex(index, X))
-          return false;
-        concatInfo[2] = X; // get total number of parts
-        index += 2;
-        if (!readHex(index, X))
-          return false;
-        concatInfo[1] = X; // get part number
-        index += 2;
-        if ((dcs & DCS_ALPHABET_MASK) == DCS_7BIT_ALPHABET_MASK)
-        {
-          dulength -= (udhlength == 6) ? 8 : 7; // 7-bit UDH 占用的 septet 数
-          if (udhlength == 5) {
-            // retrieve first char from byte following UDH
-            // bug fix Issues 28 & 30
-            if (!readHex(index, X))
-              return false;
-            udhfollower = X >> 1;
-            index += 2; // skip to next 7 octet (14 nibble) boundary
-          }
-        }
-        else
-          dulength -= (udhlength + 1); // dulength is in octets
+    if (userDataOctets < 1 || !readHex(userDataStart, X))
+      return finish(DECODE_MALFORMED);
+    const size_t udhlength = X;
+    udhTotalOctets = udhlength + 1;
+    if (udhTotalOctets > userDataOctets)
+      return finish(DECODE_MALFORMED);
+
+    // 通用 TLV 遍历 UDH：提取 8-bit(0x00)/16-bit(0x08) 长短信拼接头，
+    // 端口寻址(0x04/0x05)、语言表等其他 IE 安全跳过，避免误丢真实文本短信
+    size_t ieOff = 0;
+    const int udhBodyStart = userDataStart + 2;
+    while (ieOff < udhlength) {
+      if (ieOff + 2 > udhlength)
+        return finish(DECODE_MALFORMED);
+      unsigned char iei = 0, ielen = 0;
+      if (!readHex(udhBodyStart + static_cast<int>(ieOff * 2), iei) ||
+          !readHex(udhBodyStart + static_cast<int>((ieOff + 1) * 2), ielen))
+        return finish(DECODE_MALFORMED);
+      ieOff += 2;
+      if (ieOff + ielen > udhlength)
+        return finish(DECODE_MALFORMED);
+      const int valPos = udhBodyStart + static_cast<int>(ieOff * 2);
+      if (iei == 0x00 && ielen == 3) {
+        unsigned char ref = 0, total = 0, part = 0;
+        if (!readHex(valPos, ref) || !readHex(valPos + 2, total) || !readHex(valPos + 4, part))
+          return finish(DECODE_MALFORMED);
+        concatInfo[0] = ref;
+        concatInfo[2] = total;
+        concatInfo[1] = part;
+      } else if (iei == 0x08 && ielen == 4) {
+        unsigned char refHi = 0, refLo = 0, total = 0, part = 0;
+        if (!readHex(valPos, refHi) || !readHex(valPos + 2, refLo) ||
+            !readHex(valPos + 4, total) || !readHex(valPos + 6, part))
+          return finish(DECODE_MALFORMED);
+        concatInfo[0] = (static_cast<int>(refHi) << 8) | refLo;
+        concatInfo[2] = total;
+        concatInfo[1] = part;
       }
-      else
-        return false;
+      ieOff += ielen;
+    }
+  }
+
+  if (dcsKind == DcsKind::Gsm7)
+  {
+    const int skipSeptets = udhPresent ? static_cast<int>((udhTotalOctets * 8 + 6) / 7) : 0;
+    if (skipSeptets > dulength)
+      return finish(DECODE_MALFORMED);
+    i = pduGsm7_to_unicode(&pdu[userDataStart], dulength, skipSeptets, generalWorkBuff, generalWorkBuffLength);
+    generalWorkBuff[i] = 0;
+    return finish(DECODE_OK);
+  }
+
+  // UCS-2 (16-bit)
+  const int payloadOctets = dulength - static_cast<int>(udhTotalOctets);
+  if (payloadOctets < 0 || (payloadOctets & 1) != 0)
+    return finish(DECODE_MALFORMED);
+  index = userDataStart + static_cast<int>(udhTotalOctets * 2);
+  int remaining = payloadOctets;
+  int utfoffset = 0;
+  unsigned short ucs2;
+  while (remaining > 0)
+  {
+    if (!canRead(index, 4))
+      return finish(DECODE_MALFORMED);
+    pdu_to_ucs2(&pdu[index], 2, &ucs2);
+    index += 4;
+    remaining -= 2;
+    char utf8tmp[8] = {};  // U+FFFD 顶替(3) + 当前字符(≤3)，见 ucs2_to_utf8 注释
+    int utflength = ucs2_to_utf8(ucs2, utf8tmp);
+    if ((utfoffset + utflength) >= generalWorkBuffLength) {
+      overFlow = true;
       break;
     }
-    if (dulength < 0 || index > userDataEnd)
-      return false;
+    memcpy(generalWorkBuff + utfoffset, utf8tmp, utflength);
+    utfoffset += utflength;
   }
-  else
-  {
-    memset(concatInfo, 0, sizeof(concatInfo));
-  }
-  switch (dcs & DCS_ALPHABET_MASK)
-  {
-  case DCS_7BIT_ALPHABET_MASK:
-    outindex = 0;
-    if (dulength < 0)
-      return false;
-    {
-      int septetsFromPdu = dulength;
-      if (udhfollower >= 0 && septetsFromPdu > 0) --septetsFromPdu;
-      if (!canRead(index, ((static_cast<size_t>(septetsFromPdu) * 7 + 7) / 8) * 2))
-        return false;
-    }
-    i = pduGsm7_to_unicode(&pdu[index], dulength, (char *)generalWorkBuff,udhfollower);
-    generalWorkBuff[i] = 0;
-    rc = true;
-    break;
-  case DCS_8BIT_ALPHABET_MASK:
-    rc = false;
-    break;
-  case DCS_16BIT_ALPHABET_MASK:
-    if ((dulength & 1) != 0)
-      return false;
-    // loop on all ucs2 words until done
-    utfoffset = 0;
-    while (dulength)
-    {
-      if (!canRead(index, 4))
-        return false;
-      pdu_to_ucs2(&pdu[index], 2, &ucs2); // treat 2 octets
-      index += 4;
-      dulength -= 2;
-      char utf8tmp[8] = {};  // U+FFFD 顶替(3) + 当前字符(≤3)，见 ucs2_to_utf8 注释
-      utflength = ucs2_to_utf8(ucs2, utf8tmp);
-      // check for overflow
-      if ((utfoffset + utflength) >= generalWorkBuffLength) {
-        overFlow = true;
-        break;
-      }
-      memcpy(generalWorkBuff + utfoffset, utf8tmp, utflength);
-      utfoffset += utflength;
-    }
-    generalWorkBuff[utfoffset] = 0; // end marker
-    rc = true;
-    break;
-  default:
-    rc = false;
-  }
-  return rc;
+  generalWorkBuff[utfoffset] = 0;
+  return finish(DECODE_OK);
 }
 
 /*
@@ -1145,7 +1188,7 @@ int PDU::decodeAddress(const char *pdu, char *output, eLengthType et)
     case 5: // alphabetic, convert  nibble length to septets
       {
         char decoded[PDU_ADDRESS_TEXT_BUFFER] = {};
-        pduGsm7_to_unicode(pdu, (addressLength * 4) / 7, decoded, -1);
+        pduGsm7_to_unicode(pdu, (addressLength * 4) / 7, 0, decoded, PDU_ADDRESS_TEXT_BUFFER);
         strncpy(output, decoded, PDU_ADDRESS_TEXT_BUFFER - 1);
         output[PDU_ADDRESS_TEXT_BUFFER - 1] = 0;
       }

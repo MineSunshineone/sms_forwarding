@@ -6,10 +6,11 @@ on:
       - 'main/**'
       - 'components/**'
       - 'code/web_src/**'
+      - 'tests/**'
       - 'tools/**'
       - 'patches/**'
       - 'CMakeLists.txt'
-      - 'sdkconfig.defaults'
+      - 'sdkconfig.defaults*'
       - 'partitions_ota_1m6.csv'
       - '.github/workflows/build.yml'
   pull_request:
@@ -23,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Test modem refresh, schedules, and reply validation
+      - name: Run C++ and frontend host regressions
         run: |
           python tools/test_modem_refresh.py
           python tools/test_sim_credentials.py
@@ -35,9 +36,16 @@ jobs:
           python tools/test_sched_persistence.py
           python tools/test_sms_timestamp.py
           python tools/test_ap_provisioning.py
+          python tools/test_web_performance.py
+          python tools/test_pdu_decode.py
+          python tools/test_inbox_and_config_fixes.py
+          python tools/test_esim_lpa_fixes.py
           node tests/ap_provisioning_ui_test.js
           node tests/modem_refresh_ui_test.js
           node tests/keepalive_ui_test.js
+          node tests/ui_notifications_test.js
+          node tests/web_loading_test.js
+          node tests/inbox_and_status_ui_test.js
           node tools/tests/test_scheduled_sms_ui.js
           node --check code/web_src/app.js
           python tools/build_web_assets.py --check
@@ -45,6 +53,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:v6.0.2
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: esp32c3
+            suffix: ''
+            build_dir: build/idf6
+            sdkconfig: build/sdkconfig.idf6
+          - target: esp32s3
+            suffix: '_esp32s3'
+            build_dir: build/idf6-esp32s3
+            sdkconfig: build/sdkconfig.idf6-esp32s3
 
     steps:
       - name: Checkout repository
@@ -65,45 +85,79 @@ jobs:
           VERSION=$(grep -oP 'IDF_FW_VERSION = "\K[0-9A-Za-z.\-]+' components/idf_config/include/idf_config.h)
           test -n "$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "固件版本: $VERSION"
+          echo "固件版本: $VERSION (target=${{ matrix.target }})"
 
-      - name: Build firmware
+      - name: Build firmware (${{ matrix.target }})
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
           python tools/apply_idf_patches.py --idf-path "$IDF_PATH"
-          idf.py -B build/idf6 -D SDKCONFIG=build/sdkconfig.idf6 build
+          idf.py -D IDF_TARGET=${{ matrix.target }} -B ${{ matrix.build_dir }} -D SDKCONFIG=${{ matrix.sdkconfig }} build
 
-      - name: Package release binaries
+      - name: Package release binaries (${{ matrix.target }})
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
           V=${{ steps.version.outputs.version }}
+          SUFFIX="${{ matrix.suffix }}"
+          BDIR="${{ matrix.build_dir }}"
           mkdir -p dist
           # OTA 升级包：网页"固件升级"直接上传这个（仅 app 分区镜像）
-          cp build/idf6/sms_forwarding_idf.bin "dist/sms_forwarder_ota_v${V}.bin"
-          # 整机烧录包：bootloader+分区表+app 合并为单文件，esptool 从 0x0 烧录即可
-          esptool --chip esp32c3 merge-bin -o "dist/sms_forwarder_full_v${V}.bin" \
-            0x0 build/idf6/bootloader/bootloader.bin \
-            0x8000 build/idf6/partition_table/partition-table.bin \
-            0x10000 build/idf6/sms_forwarding_idf.bin
+          cp "${BDIR}/sms_forwarding_idf.bin" "dist/sms_forwarder${SUFFIX}_ota_v${V}.bin"
+          # 整机烧录包：ESP32-C3 与 ESP32-S3 的 bootloader 起始偏移均为 0x0
+          esptool --chip ${{ matrix.target }} merge-bin -o "dist/sms_forwarder${SUFFIX}_full_v${V}.bin" \
+            0x0 "${BDIR}/bootloader/bootloader.bin" \
+            0x8000 "${BDIR}/partition_table/partition-table.bin" \
+            0x10000 "${BDIR}/sms_forwarding_idf.bin"
           ls -l dist/
 
       - name: Upload firmware artifact (7-day retention)
         uses: actions/upload-artifact@v4
         with:
-          name: esp-idf-firmware-bin
+          name: esp-idf-firmware-${{ matrix.target }}
           path: |
             dist/*.bin
-            build/idf6/sms_forwarding_idf.bin
-            build/idf6/bootloader/bootloader.bin
-            build/idf6/partition_table/partition-table.bin
+            ${{ matrix.build_dir }}/sms_forwarding_idf.bin
+            ${{ matrix.build_dir }}/bootloader/bootloader.bin
+            ${{ matrix.build_dir }}/partition_table/partition-table.bin
           retention-days: 7
 
-      # 推送到 master 时自动发布/更新 Release：tag 为 v<版本号>，附可直接下载的固件。
-      # 同版本再次推送会更新既有 Release 的附件（覆盖同名文件），不会重复建 Release。
+  # 推送到 master 且所有目标与主机回归均通过时，汇总发布/更新 Release
+  release:
+    needs: [host-regressions, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read firmware version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(grep -oP 'IDF_FW_VERSION = "\K[0-9A-Za-z.\-]+' components/idf_config/include/idf_config.h)
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download ESP32-C3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: esp-idf-firmware-esp32c3
+          path: release-artifacts/esp32c3
+
+      - name: Download ESP32-S3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: esp-idf-firmware-esp32s3
+          path: release-artifacts/esp32s3
+
+      - name: Collect release binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp release-artifacts/esp32c3/dist/*.bin dist/
+          cp release-artifacts/esp32s3/dist/*.bin dist/
+          ls -l dist/
+
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
@@ -112,20 +166,26 @@ jobs:
           body: |
             SMS Forwarder ESP-IDF 固件 **v${{ steps.version.outputs.version }}**（构建自 `${{ github.sha }}`）
 
-            | 文件 | 用途 |
-            | --- | --- |
-            | `sms_forwarder_full_v${{ steps.version.outputs.version }}.bin` | 首次刷机、救砖、分区变化后重刷；从地址 `0x0` 整机刷写 |
-            | `sms_forwarder_ota_v${{ steps.version.outputs.version }}.bin` | 设备网页「固件升级」页直接上传（OTA，无需数据线） |
+            | 文件 | 适用芯片 | 用途 |
+            | --- | --- | --- |
+            | `sms_forwarder_full_v${{ steps.version.outputs.version }}.bin` | ESP32-C3 | 首次刷机、救砖、分区变化后重刷；从地址 `0x0` 整机刷写 |
+            | `sms_forwarder_ota_v${{ steps.version.outputs.version }}.bin` | ESP32-C3 | 设备网页「固件升级」页直接上传（OTA，无需数据线） |
+            | `sms_forwarder_esp32s3_full_v${{ steps.version.outputs.version }}.bin` | ESP32-S3（实验性） | 首次刷机；从地址 `0x0` 整机刷写（未真机实测） |
+            | `sms_forwarder_esp32s3_ota_v${{ steps.version.outputs.version }}.bin` | ESP32-S3（实验性） | 设备网页「固件升级」页直接上传（未真机实测） |
+
+            **默认硬件引脚**（如需自定义可通过 `idf.py menuconfig` → `SMS Forwarder 硬件引脚配置` 修改后自行编译）：
+            - **ESP32-C3**：`TXD=GPIO3`、`RXD=GPIO4`、`EN=GPIO5`、`配网键(BOOT)=GPIO9`
+            - **ESP32-S3**（实验性，暂未真机实测）：`TXD=GPIO17`、`RXD=GPIO18`、`EN=GPIO16`、`配网键(BOOT)=GPIO0`
 
             普通用户不需要下载源码，也不需要安装 Python/ESP-IDF。首次刷机推荐使用乐鑫官方 GUI 工具：
 
-            - Windows：[Flash Download Tool](https://docs.espressif.com/projects/esp-test-tools/en/latest/esp32c3/production_stage/tools/flash_download_tool.html)，选择 `ESP32-C3`，把 `sms_forwarder_full_v${{ steps.version.outputs.version }}.bin` 填到地址 `0x0`，选择实际串口和 `460800` 波特率后开始刷写。
-            - Chrome / Edge：[ESP Launchpad](https://espressif.github.io/esp-launchpad/) 自定义固件刷写，选择 `sms_forwarder_full_v${{ steps.version.outputs.version }}.bin`，地址填 `0x0`。
+            - Windows：[Flash Download Tool](https://docs.espressif.com/projects/esp-test-tools/en/latest/esp32c3/production_stage/tools/flash_download_tool.html)，选择对应芯片（`ESP32-C3` 或 `ESP32-S3`），把对应的 `full` 包填到地址 `0x0`，选择实际串口和 `460800` 波特率后开始刷写。
+            - Chrome / Edge：[ESP Launchpad](https://espressif.github.io/esp-launchpad/) 自定义固件刷写，选择对应的 `full` 包，地址填 `0x0`。
 
-            已经安装 Python/esptool 的高级用户，也可以用命令行刷完整包（按实际串口号替换 `COM5`）：
+            已经安装 Python/esptool 的高级用户，也可以用命令行刷完整包（按实际芯片和串口号替换）：
 
             ```powershell
             esptool --chip esp32c3 -p COM5 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB 0x0 sms_forwarder_full_v${{ steps.version.outputs.version }}.bin
             ```
 
-            OTA 升级：打开设备网页的「固件升级」页，上传 `sms_forwarder_ota_v${{ steps.version.outputs.version }}.bin`。不要把 `full` 包上传到网页 OTA，也不要把 `ota` 包从 `0x0` 当整机镜像刷写。
+            OTA 升级：打开设备网页的「固件升级」页，上传对应芯片的 `ota` 包。不要把 `full` 包上传到网页 OTA，也不要把 `ota` 包从 `0x0` 当整机镜像刷写。

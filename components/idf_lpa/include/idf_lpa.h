@@ -33,18 +33,6 @@ std::string idf_lpa_mask_matching_id(const std::string& matching_id);
 // 对短期敏感字符串做显式清零并释放容量。
 void idf_lpa_clear_sensitive(std::string& value);
 
-struct LpaAuthenticationResult {
-    // true 表示服务器要求 Confirmation Code；Gate 3 不会因此继续写卡。
-    bool confirmationCodeRequired = false;
-};
-
-// 执行 SGP.22 v2.7 的 InitiateAuthentication、AuthenticateServer、AuthenticateClient。
-// 成功只表示服务器认证链完成，不表示 Profile 已下载或写入 eUICC。
-// 认证对象、transactionId 和证书均只在函数生命周期内存在于 RAM。
-esp_err_t idf_lpa_run_authentication(const LpaActivationCode& activation_code,
-                                     LpaAuthenticationResult& result,
-                                     std::string& safe_message);
-
 // 完成后台下载链。回调只用于把阶段和 Confirmation Code
 // 接回现有 idf_web job，不在 HTTP handler 中执行协议。
 struct LpaDownloadObserver {

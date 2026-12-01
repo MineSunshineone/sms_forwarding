@@ -8,21 +8,14 @@
 #include <limits>
 #include <utility>
 
+#include "idf_util.h"
+
 namespace idf_esim_internal {
 namespace {
 
-static std::string trim_ascii_copy(const std::string& value)
-{
-    size_t begin = 0;
-    while (begin < value.size() && isspace(static_cast<unsigned char>(value[begin]))) ++begin;
-    size_t end = value.size();
-    while (end > begin && isspace(static_cast<unsigned char>(value[end - 1]))) --end;
-    return value.substr(begin, end - begin);
-}
-
 static bool parse_decimal(const std::string& value, size_t& out)
 {
-    std::string text = trim_ascii_copy(value);
+    std::string text = idf_util_trim_copy(value);
     if (text.empty()) return false;
     size_t parsed = 0;
     for (char ch : text) {
@@ -74,8 +67,13 @@ static void append_len(std::vector<uint8_t>& out, size_t len)
     } else if (len <= 0xFFU) {
         out.push_back(0x81);
         out.push_back(static_cast<uint8_t>(len));
-    } else {
+    } else if (len <= 0xFFFFU) {
         out.push_back(0x82);
+        out.push_back(static_cast<uint8_t>((len >> 8U) & 0xFFU));
+        out.push_back(static_cast<uint8_t>(len & 0xFFU));
+    } else {
+        out.push_back(0x83);
+        out.push_back(static_cast<uint8_t>((len >> 16U) & 0xFFU));
         out.push_back(static_cast<uint8_t>((len >> 8U) & 0xFFU));
         out.push_back(static_cast<uint8_t>(len & 0xFFU));
     }
@@ -91,7 +89,7 @@ static bool find_unique_prefixed_line(const std::string& response,
     while (pos <= response.size()) {
         size_t end = response.find('\n', pos);
         if (end == std::string::npos) end = response.size();
-        std::string row = trim_ascii_copy(response.substr(pos, end - pos));
+        std::string row = idf_util_trim_copy(response.substr(pos, end - pos));
         if (row.rfind(prefix, 0) == 0) {
             if (found) return false;
             line = std::move(row);
@@ -109,7 +107,7 @@ static bool contains_standalone_error_line(const std::string& response)
     while (pos <= response.size()) {
         size_t end = response.find('\n', pos);
         if (end == std::string::npos) end = response.size();
-        std::string row = trim_ascii_copy(response.substr(pos, end - pos));
+        std::string row = idf_util_trim_copy(response.substr(pos, end - pos));
         if (row == "ERROR" || row.rfind("+CMS ERROR", 0) == 0 ||
             row.rfind("+CME ERROR", 0) == 0) {
             return true;
@@ -118,6 +116,18 @@ static bool contains_standalone_error_line(const std::string& response)
         pos = end + 1U;
     }
     return false;
+}
+
+static bool parse_tlv_list(const std::vector<uint8_t>& data, std::vector<Tlv>& out, std::string& message)
+{
+    out.clear();
+    size_t pos = 0;
+    while (pos < data.size()) {
+        Tlv item;
+        if (!parse_tlv_one(data, data.size(), pos, item, message, 0)) return false;
+        out.push_back(std::move(item));
+    }
+    return true;
 }
 
 static std::string version_text(const std::vector<uint8_t>& value)
@@ -287,18 +297,6 @@ bool parse_tlv(const std::vector<uint8_t>& data, Tlv& out, std::string& message)
     return true;
 }
 
-bool parse_tlv_list(const std::vector<uint8_t>& data, std::vector<Tlv>& out, std::string& message)
-{
-    out.clear();
-    size_t pos = 0;
-    while (pos < data.size()) {
-        Tlv item;
-        if (!parse_tlv_one(data, data.size(), pos, item, message, 0)) return false;
-        out.push_back(std::move(item));
-    }
-    return true;
-}
-
 void append_tlv(std::vector<uint8_t>& out,
                 const uint8_t* tag,
                 size_t tag_len,
@@ -332,12 +330,12 @@ CsimParseResult parse_terminal_capability_csim(const std::string& response,
         return CsimParseResult::malformed;
     }
     size_t q1 = line.find('"', comma + 1U);
-    if (q1 == std::string::npos || !trim_ascii_copy(line.substr(comma + 1U, q1 - comma - 1U)).empty()) {
+    if (q1 == std::string::npos || !idf_util_trim_copy(line.substr(comma + 1U, q1 - comma - 1U)).empty()) {
         message = "+CSIM 响应数据缺少引号";
         return CsimParseResult::malformed;
     }
     size_t q2 = line.find('"', q1 + 1U);
-    if (q2 == std::string::npos || !trim_ascii_copy(line.substr(q2 + 1U)).empty()) {
+    if (q2 == std::string::npos || !idf_util_trim_copy(line.substr(q2 + 1U)).empty()) {
         message = "+CSIM 响应引号或尾部数据无效";
         return CsimParseResult::malformed;
     }

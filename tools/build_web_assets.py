@@ -49,7 +49,8 @@ def read_text(path: Path) -> str:
 def minify_css(text: str) -> str:
     text = re.sub(r"/\*[\s\S]*?\*/", "", text)
     text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"\s*([{}:;,>+~])\s*", r"\1", text)
+    # 不可去掉 '+' 两侧空白：CSS calc(100% + 2px) 规范强制要求 '+' 两侧保留空格
+    text = re.sub(r"\s*([{}:;,>~])\s*", r"\1", text)
     text = text.replace(";}", "}")
     return text.strip()
 

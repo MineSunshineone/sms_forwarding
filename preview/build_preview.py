@@ -34,13 +34,13 @@ panels = {name: read(SRC / "panels" / f"{name}.html") for name in PANELS}
 
 mock_config = {
     "assetHash": "preview",
-    "uptimeText": "3天 04:18:22",
     "webUser": "admin",
-    "webPass": "demo-password",
+    "webPass": "",
     "smtpServer": "smtp.example.com",
     "smtpPort": 465,
     "smtpUser": "sms-demo@example.com",
-    "smtpPass": "demo-auth-code",
+    "smtpPass": "",
+    "smtpPassSet": True,
     "smtpSendTo": "owner@example.com",
     "adminPhone": "+44 7700 900123",
     "numberBlackList": "+44 7700 900999\nAD-SENDER",
@@ -48,19 +48,23 @@ mock_config = {
     "emailEnabled": True,
     "pushEnabled": True,
     "emailConfigured": True,
-    "modemReady": True,
-    "pushEnabledCount": 2,
-    "inboxMax": 120,
     "ntpServer": "ntp.aliyun.com",
+    "mdnsHost": "sms",
     "tzOffsetMin": 480,
     "rebootEnabled": True,
     "rebootHour": 4,
     "hbEnabled": True,
     "hbHour": 9,
+    "smsHealthEnabled": False,
+    "smsHealthHour": 10,
+    "smsHealthNotify": True,
     "dataEnabled": False,
+    "roamingEnabled": True,
     "apn": "giffgaff.com",
     "phoneNumber": "+44 7700 900123",
     "operatorPlmn": "",
+    "netLedEnabled": True,
+    "callNotifyEnabled": True,
     "wifiTxPowerQuarterDbm": 34,
     "wifiNetworks": [
         {"ssid": "Demo-WiFi", "passSet": True},
@@ -101,7 +105,7 @@ mock_config = {
 }
 
 mock_status = {
-    "version": "1.1.7-preview",
+    "version": "1.1.8-preview",
     "modemReady": True,
     "modemPhase": "ready",
     "wifiConnected": True,
@@ -161,6 +165,7 @@ mock_status = {
     "resetReason": 1,
     "configValid": True,
     "timeSynced": True,
+    "chipModel": "ESP32-C3",
     "chipTemp": 42.5,
 }
 
@@ -172,6 +177,7 @@ mock_messages = [
         "ts": "2026-07-03 14:46:40",
         "text": "Your AI service verification code is 482913. It expires in 5 minutes.",
         "fwd": True,
+        "status": "forwarded",
     },
     {
         "id": 85,
@@ -180,6 +186,7 @@ mock_messages = [
         "ts": "2026-07-03 13:35:00",
         "text": "Your giffgaff SIM is active. Keep it topped up or use it periodically.",
         "fwd": True,
+        "status": "forwarded",
     },
     {
         "id": 84,
@@ -188,6 +195,7 @@ mock_messages = [
         "ts": "2026-07-03 12:58:20",
         "text": "测试短信：Bark、邮件和 Webhook 都应收到这条转发。",
         "fwd": True,
+        "status": "forwarded",
     },
 ]
 
@@ -198,7 +206,7 @@ mock_sent = [
 
 mock_log = [
     "配置已加载: wifi=Demo-WiFi, webUser=admin",
-    "ESP-IDF 迁移版启动: 1.1.7-preview",
+    "ESP-IDF 迁移版启动: 1.1.8-preview",
     "Web 资源 hash=preview shell=1595 css=4249 js=16968",
     "mDNS 已启动: http://sms.local",
     "连接 WiFi: Demo-WiFi",
@@ -258,7 +266,7 @@ stub = f"""<script>
     if (url.indexOf('/prevlog') >= 0) return resp({{}}, logs.slice(0, 6).join('\\n'));
     if (url.indexOf('/keepalive') >= 0) return resp({{
       enabled: true, intervalDays: 175, action: 1, target: '',
-      url: 'http://gg.incrafttime.top/api/payload?size=64342',
+      url: 'https://gg.incrafttime.top/api/payload?size=64342',
       lastTime: 1777680000, daysLeft: 113, timeValid: true,
       queued: false, running: false, done: true, success: true,
       message: '预览模式：保号状态正常'
@@ -269,7 +277,7 @@ stub = f"""<script>
       {{ssid:'Lab-5G', rssi:-67, enc:1}},
       {{ssid:'Guest', rssi:-72, enc:0}}
     ]);
-    if (url.indexOf('/testpush') >= 0) return resp({{success:true, queued:false, running:false, done:true, success:true, message:'预览模式：测试推送成功'}});
+    if (url.indexOf('/testpush') >= 0) return resp({{queued:false, running:false, done:true, success:true, message:'预览模式：测试推送成功'}});
     if (url.indexOf('/ping') >= 0) return resp({{success:true, queued:false, running:url.indexOf('action=status') < 0, done:url.indexOf('action=status') >= 0, message:'预览模式：蜂窝 payload 下载成功，已关闭 PDP'}});
     if (url.indexOf('/modem') >= 0 || url.indexOf('/flight') >= 0 || url.indexOf('/ussd') >= 0 || url.indexOf('/at?') >= 0) {{
       return resp({{success:true, message:'预览模式：示例响应'}});

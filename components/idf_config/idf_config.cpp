@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "idf_log.h"
+#include "idf_util.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -77,6 +78,14 @@ static bool is_blank(const std::string& value)
     return value.find_first_not_of(" \t\r\n") == std::string::npos;
 }
 
+static void limit_utf8_bytes(std::string& value, size_t max_len)
+{
+    if (value.size() <= max_len) return;
+    size_t end = max_len;
+    while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80) --end;
+    value.resize(end);
+}
+
 static std::string read_str(nvs_handle_t nvs, const char* key, const char* fallback, size_t max_len = 1024)
 {
     size_t len = 0;
@@ -94,12 +103,9 @@ static std::string read_str(nvs_handle_t nvs, const char* key, const char* fallb
     }
     if (!value.empty() && value.back() == '\0') value.pop_back();
     if (value.size() > max_len) {
-        // 截断保留而不是丢弃：Arduino 版对字符串没有长度上限，OTA 迁移过来的
-        // 超长规则/黑名单若被静默清空，下次保存还会把 NVS 里完好的原值覆盖掉
-        size_t end = max_len;
-        while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80) --end;
-        value.resize(end);
-        ESP_LOGE(TAG, "NVS 字符串 %s 超长，已截断保留前 %u 字节", key, static_cast<unsigned>(end));
+        // 截断保留历史超长文本配置，避免整项被静默清空
+        limit_utf8_bytes(value, max_len);
+        ESP_LOGE(TAG, "NVS 字符串 %s 超长，已截断保留前 %u 字节", key, static_cast<unsigned>(value.size()));
         idf_logf("配置项 %s 超长，已截断保留(建议在网页里检查该项)", key);
     }
     return value;
@@ -141,14 +147,6 @@ static int clamp_int(int value, int lo, int hi)
     return value < lo ? lo : (value > hi ? hi : value);
 }
 
-static void limit_utf8_bytes(std::string& value, size_t max_len)
-{
-    if (value.size() <= max_len) return;
-    size_t end = max_len;
-    while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80) --end;
-    value.resize(end);
-}
-
 // 凭据主键必须完整读取；通用字符串读取的截断策略不能用于 ICCID。
 static std::string read_iccid(nvs_handle_t nvs, const char* key)
 {
@@ -165,6 +163,19 @@ static bool digits_only(const std::string& value, size_t min_len, size_t max_len
 {
     if (value.size() < min_len || value.size() > max_len) return false;
     return std::all_of(value.begin(), value.end(), [](unsigned char ch) { return isdigit(ch); });
+}
+
+// SIM PIN/PUK 严格完整读取：绝不截断异常超长值，防止误把截断后的前缀送去解锁消耗次数
+static std::string read_sim_secret(nvs_handle_t nvs, const char* key, size_t min_len, size_t max_len)
+{
+    size_t len = 0;
+    if (nvs_get_str(nvs, key, nullptr, &len) != ESP_OK) return {};
+    if (len <= min_len || len > max_len + 1) return {};
+    std::string value(len, '\0');
+    if (nvs_get_str(nvs, key, value.data(), &len) != ESP_OK ||
+        len != value.size() || value.back() != '\0') return {};
+    value.pop_back();
+    return digits_only(value, min_len, max_len) ? value : std::string();
 }
 
 static void sanitize_sim_credentials(IdfConfig& c)
@@ -195,13 +206,11 @@ static constexpr bool wifi_tx_power_valid(uint8_t power)
 static_assert(wifi_tx_power_valid(34) && wifi_tx_power_valid(80) && !wifi_tx_power_valid(40),
               "WiFi 功率档位必须与 ESP-IDF 映射表一致");
 
-static std::string trim_copy(const std::string& value);
-
 // mDNS 主机名规范化：只保留 DNS 标签合法字符(小写字母/数字/连字符)，大写转小写；
 // 容忍用户误填 http:// 前缀或 .local 后缀，自动剥离；结果为空回退默认 "sms"
 static void sanitize_mdns_host(std::string& host)
 {
-    std::string src = trim_copy(host);
+    std::string src = idf_util_trim_copy(host);
     if (src.rfind("http://", 0) == 0) src = src.substr(7);
     else if (src.rfind("https://", 0) == 0) src = src.substr(8);
     size_t dot = src.find('.');
@@ -220,12 +229,12 @@ static void sanitize_mdns_host(std::string& host)
 
 static void normalize_config(IdfConfig& c)
 {
-    // 历史 WiFi 列表：截断超长字段、去掉空槽/同名重复并前移，保持槽位连续
+    // 历史 WiFi 列表：按 802.11 上限截断、去掉空槽/同名重复并前移，保持槽位连续
     {
         int w = 0;
         for (int i = 0; i < IDF_MAX_WIFI_NETWORKS; ++i) {
-            limit_utf8_bytes(c.wifiNetworks[i].ssid, 64);
-            limit_utf8_bytes(c.wifiNetworks[i].pass, 128);
+            limit_utf8_bytes(c.wifiNetworks[i].ssid, 32);
+            limit_utf8_bytes(c.wifiNetworks[i].pass, 64);
             if (is_blank(c.wifiNetworks[i].ssid)) continue;
             bool dup = false;
             for (int j = 0; j < w; ++j) {
@@ -295,14 +304,6 @@ static void normalize_config(IdfConfig& c)
         limit_utf8_bytes(t.replySender, 128);
         limit_utf8_bytes(t.replyBody, 128);
     }
-}
-
-static std::string trim_copy(const std::string& value)
-{
-    size_t start = value.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return {};
-    size_t end = value.find_last_not_of(" \t\r\n");
-    return value.substr(start, end - start + 1);
 }
 
 static bool looks_like_url(const std::string& value)
@@ -379,24 +380,28 @@ static bool parse_u32_strict(const std::string& value, uint32_t& out)
     return true;
 }
 
-static void import_int_field(int& target, const std::string& value)
+static bool import_int_field(int& target, const std::string& value)
 {
     int parsed = 0;
-    if (parse_int_strict(value, parsed)) target = parsed;
+    if (!parse_int_strict(value, parsed)) return false;
+    target = parsed;
+    return true;
 }
 
-static void import_u8_field(uint8_t& target, const std::string& value)
+static bool import_u8_field(uint8_t& target, const std::string& value)
 {
     int parsed = 0;
-    if (parse_int_strict(value, parsed) && parsed >= 0 && parsed <= 255) {
-        target = static_cast<uint8_t>(parsed);
-    }
+    if (!parse_int_strict(value, parsed) || parsed < 0 || parsed > 255) return false;
+    target = static_cast<uint8_t>(parsed);
+    return true;
 }
 
-static void import_u32_field(uint32_t& target, const std::string& value)
+static bool import_u32_field(uint32_t& target, const std::string& value)
 {
     uint32_t parsed = 0;
-    if (parse_u32_strict(value, parsed)) target = parsed;
+    if (!parse_u32_strict(value, parsed)) return false;
+    target = parsed;
+    return true;
 }
 
 static void append_kv(std::string& out, const char* key, const std::string& value)
@@ -431,18 +436,43 @@ static bool is_redacted_secret(const std::string& value)
     return value == "__REDACTED__";
 }
 
-// POSIX ERE 不认识 Perl 风格 \d \w \s；Arduino 版自研引擎支持这些转义，迁移前
-// 用户已存的转发规则依赖它们，先翻译成 POSIX 字符类再编译。
+// POSIX ERE 不认识 Perl 风格 \d \w \s；翻译成 POSIX 字符类后再编译。
 // 保存时校验(本文件)与运行时匹配(idf_push)共用，保证两边语义一致。
 std::string idf_config_translate_perl_classes(const std::string& pattern)
 {
     std::string out;
     out.reserve(pattern.size() + 16);
     bool in_bracket = false;
+    size_t bracket_start = 0;
     for (size_t i = 0; i < pattern.size(); ++i) {
         char ch = pattern[i];
-        if (ch == '[' && !in_bracket) { in_bracket = true; out += ch; continue; }
-        if (ch == ']' && in_bracket) { in_bracket = false; out += ch; continue; }
+        if (ch == '[' && !in_bracket) {
+            in_bracket = true;
+            bracket_start = i;
+            out += ch;
+            continue;
+        }
+        if (in_bracket) {
+            // 嵌套 POSIX 字符类 [:...:] / [=...=] / [....] 整体透传，避免其末尾 ']' 提前结束外层 '['
+            if (ch == '[' && i + 1 < pattern.size() &&
+                (pattern[i + 1] == ':' || pattern[i + 1] == '=' || pattern[i + 1] == '.')) {
+                char delim = pattern[i + 1];
+                size_t close = pattern.find(std::string(1, delim) + "]", i + 2);
+                if (close != std::string::npos) {
+                    out.append(pattern, i, close + 2 - i);
+                    i = close + 1;
+                    continue;
+                }
+            }
+            // '[' 后的首字符(或 '[^' 后的首字符)为 ']' 时表示字面量 ']'，不结束字符类
+            bool literal_close = (i == bracket_start + 1) ||
+                                 (i == bracket_start + 2 && pattern[bracket_start + 1] == '^');
+            if (ch == ']' && !literal_close) {
+                in_bracket = false;
+                out += ch;
+                continue;
+            }
+        }
         if (ch != '\\' || i + 1 >= pattern.size()) { out += ch; continue; }
         char next = pattern[i + 1];
         const char* body = nullptr;
@@ -477,7 +507,7 @@ esp_err_t idf_config_validate_forward_rules(const std::string& rules, std::strin
     while (pos < rules.size()) {
         size_t end = rules.find('\n', pos);
         if (end == std::string::npos) end = rules.size();
-        std::string line = trim_copy(rules.substr(pos, end - pos));
+        std::string line = idf_util_trim_copy(rules.substr(pos, end - pos));
         pos = end + (end < rules.size() ? 1 : 0);
         ++line_no;
         if (line.empty()) continue;
@@ -488,7 +518,7 @@ esp_err_t idf_config_validate_forward_rules(const std::string& rules, std::strin
         size_t t3 = line.find('\t', t2 + 1);
         std::string type = line.substr(0, t1);
         std::string pat = line.substr(t1 + 1, t2 - t1 - 1);
-        std::string enabled = t3 == std::string::npos ? "1" : trim_copy(line.substr(t3 + 1));
+        std::string enabled = t3 == std::string::npos ? "1" : idf_util_trim_copy(line.substr(t3 + 1));
         if (enabled == "0" || pat.empty() || type == "kw") continue;
         if (type != "from" && type != "re") continue;
 
@@ -529,14 +559,14 @@ esp_err_t idf_config_load(void)
 
     if (err == ESP_OK) {
         // 槽位 0 沿用旧键，其余槽位用 wifiNSsid/wifiNPass(N=1..4)，旧固件配置无缝升级
-        next.wifiNetworks[0].ssid = read_str(nvs, "wifiSsid", "", 64);
-        next.wifiNetworks[0].pass = read_str(nvs, "wifiPass", "", 128);
+        next.wifiNetworks[0].ssid = read_str(nvs, "wifiSsid", "", 32);
+        next.wifiNetworks[0].pass = read_str(nvs, "wifiPass", "", 64);
         for (int i = 1; i < IDF_MAX_WIFI_NETWORKS; ++i) {
             char key[16];
             snprintf(key, sizeof(key), "wifi%dSsid", i);
-            next.wifiNetworks[i].ssid = read_str(nvs, key, "", 64);
+            next.wifiNetworks[i].ssid = read_str(nvs, key, "", 32);
             snprintf(key, sizeof(key), "wifi%dPass", i);
-            next.wifiNetworks[i].pass = read_str(nvs, key, "", 128);
+            next.wifiNetworks[i].pass = read_str(nvs, key, "", 64);
         }
         next.wifiTxPowerQuarterDbm = read_u8(nvs, "wifiTxPwr", 34);
         next.smtpServer = read_str(nvs, "smtpServer", "", 128);
@@ -582,8 +612,8 @@ esp_err_t idf_config_load(void)
             char key[20];
             IdfSimCredential& item = next.simCredentials[i];
             snprintf(key, sizeof(key), "sim%dIccid", i); item.iccid = read_iccid(nvs, key);
-            snprintf(key, sizeof(key), "sim%dPin", i); item.pin = read_str(nvs, key, "", 8);
-            snprintf(key, sizeof(key), "sim%dPuk", i); item.puk = read_str(nvs, key, "", 8);
+            snprintf(key, sizeof(key), "sim%dPin", i); item.pin = read_sim_secret(nvs, key, 4, 8);
+            snprintf(key, sizeof(key), "sim%dPuk", i); item.puk = read_sim_secret(nvs, key, 8, 8);
             snprintf(key, sizeof(key), "sim%dPinMax", i); item.pinMaxAttempts = read_u8(nvs, key, 1);
             snprintf(key, sizeof(key), "sim%dPukMax", i); item.pukMaxAttempts = read_u8(nvs, key, 1);
             snprintf(key, sizeof(key), "sim%dPinFail", i); item.pinFailedAttempts = read_u8(nvs, key, 0);
@@ -591,45 +621,35 @@ esp_err_t idf_config_load(void)
         }
 
         for (int i = 0; i < IDF_MAX_PUSH_CHANNELS; ++i) {
-            char prefix[12];
-            snprintf(prefix, sizeof(prefix), "push%d", i);
-            auto key = [&](const char* suffix) {
-                char buf[24];
-                snprintf(buf, sizeof(buf), "%s%s", prefix, suffix);
-                return std::string(buf);
-            };
+            char key[24];
             IdfPushChannel& ch = next.pushChannels[i];
-            ch.enabled = read_bool(nvs, key("en").c_str(), false);
-            ch.type = read_u8(nvs, key("type").c_str(), 1);
-            ch.url = read_str(nvs, key("url").c_str(), "", 512);
-            ch.name = read_str(nvs, key("name").c_str(), channel_default_name(i).c_str(), 64);
-            ch.key1 = read_str(nvs, key("k1").c_str(), "", 256);
-            ch.key2 = read_str(nvs, key("k2").c_str(), "", 512);
-            ch.customBody = read_str(nvs, key("body").c_str(), "", 1024);
+            snprintf(key, sizeof(key), "push%den", i); ch.enabled = read_bool(nvs, key, false);
+            snprintf(key, sizeof(key), "push%dtype", i); ch.type = read_u8(nvs, key, 1);
+            snprintf(key, sizeof(key), "push%durl", i); ch.url = read_str(nvs, key, "", 512);
+            snprintf(key, sizeof(key), "push%dname", i); ch.name = read_str(nvs, key, channel_default_name(i).c_str(), 64);
+            snprintf(key, sizeof(key), "push%dk1", i); ch.key1 = read_str(nvs, key, "", 256);
+            snprintf(key, sizeof(key), "push%dk2", i); ch.key2 = read_str(nvs, key, "", 512);
+            snprintf(key, sizeof(key), "push%dbody", i); ch.customBody = read_str(nvs, key, "", 1024);
         }
 
         for (int i = 0; i < IDF_MAX_SCHED_TASKS; ++i) {
-            auto key = [&](const char* suffix) {
-                char buf[16];
-                snprintf(buf, sizeof(buf), "st%d%s", i, suffix);
-                return std::string(buf);
-            };
+            char key[16];
             IdfSchedTask& t = next.schedTasks[i];
-            t.enabled = read_bool(nvs, key("En").c_str(), false);
-            t.name = read_str(nvs, key("Name").c_str(), "", 32);
-            t.profile = read_str(nvs, key("Prof").c_str(), "", 64);
-            t.switchBack = read_bool(nvs, key("Back").c_str(), true);
-            t.intervalDays = read_i32(nvs, key("Days").c_str(), 30);
-            t.action = read_u8(nvs, key("Act").c_str(), 0);
-            t.target = read_str(nvs, key("Tgt").c_str(), "", 128);
-            t.payload = read_str(nvs, key("Pay").c_str(), "", 128);
-            t.startMinute = read_i32(nvs, key("Time").c_str(), -1);
-            t.checkSystem = read_bool(nvs, key("Sys").c_str(), false);
-            t.checkReply = read_bool(nvs, key("Reply").c_str(), false);
-            t.replySender = read_str(nvs, key("Sender").c_str(), "", 128);
-            t.replyBody = read_str(nvs, key("Body").c_str(), "", 128);
-            t.replyTimeoutSec = read_i32(nvs, key("Timeout").c_str(), 300);
-            t.lastRun = read_u32(nvs, key("Last").c_str(), 0);
+            snprintf(key, sizeof(key), "st%dEn", i); t.enabled = read_bool(nvs, key, false);
+            snprintf(key, sizeof(key), "st%dName", i); t.name = read_str(nvs, key, "", 32);
+            snprintf(key, sizeof(key), "st%dProf", i); t.profile = read_str(nvs, key, "", 64);
+            snprintf(key, sizeof(key), "st%dBack", i); t.switchBack = read_bool(nvs, key, true);
+            snprintf(key, sizeof(key), "st%dDays", i); t.intervalDays = read_i32(nvs, key, 30);
+            snprintf(key, sizeof(key), "st%dAct", i); t.action = read_u8(nvs, key, 0);
+            snprintf(key, sizeof(key), "st%dTgt", i); t.target = read_str(nvs, key, "", 128);
+            snprintf(key, sizeof(key), "st%dPay", i); t.payload = read_str(nvs, key, "", 128);
+            snprintf(key, sizeof(key), "st%dTime", i); t.startMinute = read_i32(nvs, key, -1);
+            snprintf(key, sizeof(key), "st%dSys", i); t.checkSystem = read_bool(nvs, key, false);
+            snprintf(key, sizeof(key), "st%dReply", i); t.checkReply = read_bool(nvs, key, false);
+            snprintf(key, sizeof(key), "st%dSender", i); t.replySender = read_str(nvs, key, "", 128);
+            snprintf(key, sizeof(key), "st%dBody", i); t.replyBody = read_str(nvs, key, "", 128);
+            snprintf(key, sizeof(key), "st%dTimeout", i); t.replyTimeoutSec = read_i32(nvs, key, 300);
+            snprintf(key, sizeof(key), "st%dLast", i); t.lastRun = read_u32(nvs, key, 0);
         }
 
         // 旧版(多通道之前)单通道配置一次性迁移：httpUrl/barkMode → 通道1
@@ -805,110 +825,132 @@ std::string idf_config_export_text(bool full_export)
     return out;
 }
 
-static void apply_import_key(IdfConfig& c, const std::string& key, const std::string& value)
+static bool apply_import_key(IdfConfig& c, const std::string& key, const std::string& value)
 {
-    if (key == "wifiSsid") c.wifiNetworks[0].ssid = value;
-    else if (key == "wifiPass" && !is_redacted_secret(value)) c.wifiNetworks[0].pass = value;
-    else if (key.size() == 9 && key.rfind("wifi", 0) == 0 &&
-             isdigit(static_cast<unsigned char>(key[4]))) {
+    if (key == "wifiSsid") { c.wifiNetworks[0].ssid = value; return true; }
+    if (key == "wifiPass") {
+        if (is_redacted_secret(value)) return false;
+        c.wifiNetworks[0].pass = value;
+        return true;
+    }
+    if (key.size() == 9 && key.rfind("wifi", 0) == 0 &&
+        isdigit(static_cast<unsigned char>(key[4]))) {
         // wifi1Ssid / wifi1Pass … 备用槽位(脱敏导出的密码占位跳过，保留原值)
         int idx = key[4] - '0';
-        if (idx < 1 || idx >= IDF_MAX_WIFI_NETWORKS) return;
+        if (idx < 1 || idx >= IDF_MAX_WIFI_NETWORKS) return false;
         std::string suffix = key.substr(5);
-        if (suffix == "Ssid") c.wifiNetworks[idx].ssid = value;
-        else if (suffix == "Pass" && !is_redacted_secret(value)) c.wifiNetworks[idx].pass = value;
+        if (suffix == "Ssid") { c.wifiNetworks[idx].ssid = value; return true; }
+        if (suffix == "Pass" && !is_redacted_secret(value)) { c.wifiNetworks[idx].pass = value; return true; }
+        return false;
     }
-    else if (key == "wifiTxPowerQuarterDbm") import_u8_field(c.wifiTxPowerQuarterDbm, value);
-    else if (key == "smtpServer") c.smtpServer = value;
-    else if (key == "smtpPort") import_int_field(c.smtpPort, value);
-    else if (key == "smtpUser") c.smtpUser = value;
-    else if (key == "smtpPass" && !is_redacted_secret(value)) c.smtpPass = value;
-    else if (key == "smtpSendTo") c.smtpSendTo = value;
-    else if (key == "adminPhone") c.adminPhone = value;
-    else if (key == "webUser" && !is_blank(value)) c.webUser = value;
-    else if (key == "webPass" && !is_blank(value) && !is_redacted_secret(value)) c.webPass = value;
-    else if (key == "numBlkList" || key == "numberBlackList") c.numberBlackList = value;
-    else if (key == "fwdRules" || key == "forwardRules") c.forwardRules = value;
-    else if (key == "emailEnabled") c.emailEnabled = bool_from_text(value);
-    else if (key == "pushEnabled") c.pushEnabled = bool_from_text(value);
-    else if (key == "tzOffsetMin") import_int_field(c.tzOffsetMin, value);
-    else if (key == "ntpServer") c.ntpServer = value;
-    else if (key == "mdnsHost") c.mdnsHost = value;
-    else if (key == "rebootEnabled") c.rebootEnabled = bool_from_text(value);
-    else if (key == "rebootHour") import_int_field(c.rebootHour, value);
-    else if (key == "hbEnabled") c.hbEnabled = bool_from_text(value);
-    else if (key == "hbHour") import_int_field(c.hbHour, value);
-    else if (key == "smsHealthEnabled") c.smsHealthEnabled = bool_from_text(value);
-    else if (key == "smsHealthHour") import_int_field(c.smsHealthHour, value);
-    else if (key == "smsHealthNotify") c.smsHealthNotify = bool_from_text(value);
-    else if (key == "kaEnabled") c.kaEnabled = bool_from_text(value);
-    else if (key == "kaIntervalDays") import_int_field(c.kaIntervalDays, value);
-    else if (key == "kaAction") import_u8_field(c.kaAction, value);
-    else if (key == "kaTarget") c.kaTarget = value;
-    else if (key == "kaUrl") c.kaUrl = value.empty() ? IDF_KEEPALIVE_DEFAULT_URL : value;
-    else if (key == "kaProfile") c.kaProfile = value;
-    else if (key == "kaLastTime") import_u32_field(c.kaLastTime, value);
-    else if (key == "netLedEnabled") c.netLedEnabled = bool_from_text(value);
-    else if (key == "callNotifyEnabled") c.callNotifyEnabled = bool_from_text(value);
-    else if (key == "dataEnabled") c.dataEnabled = bool_from_text(value);
-    else if (key == "roamingEnabled") c.roamingEnabled = bool_from_text(value);
-    else if (key == "apn") c.apn = value;
-    else if (key == "operatorPlmn") c.operatorPlmn = value;
-    else if (key == "phoneNumber") c.phoneNumber = value;
-    else if (key.rfind("sim", 0) == 0 && key.size() > 4 && isdigit(static_cast<unsigned char>(key[3]))) {
+    if (key == "wifiTxPowerQuarterDbm") return import_u8_field(c.wifiTxPowerQuarterDbm, value);
+    if (key == "smtpServer") { c.smtpServer = value; return true; }
+    if (key == "smtpPort") return import_int_field(c.smtpPort, value);
+    if (key == "smtpUser") { c.smtpUser = value; return true; }
+    if (key == "smtpPass") {
+        if (is_redacted_secret(value)) return false;
+        c.smtpPass = value;
+        return true;
+    }
+    if (key == "smtpSendTo") { c.smtpSendTo = value; return true; }
+    if (key == "adminPhone") { c.adminPhone = value; return true; }
+    if (key == "webUser") {
+        if (is_blank(value)) return false;
+        c.webUser = value;
+        return true;
+    }
+    if (key == "webPass") {
+        if (is_blank(value) || is_redacted_secret(value)) return false;
+        c.webPass = value;
+        return true;
+    }
+    if (key == "numBlkList" || key == "numberBlackList") { c.numberBlackList = value; return true; }
+    if (key == "fwdRules" || key == "forwardRules") { c.forwardRules = value; return true; }
+    if (key == "emailEnabled") { c.emailEnabled = bool_from_text(value); return true; }
+    if (key == "pushEnabled") { c.pushEnabled = bool_from_text(value); return true; }
+    if (key == "tzOffsetMin") return import_int_field(c.tzOffsetMin, value);
+    if (key == "ntpServer") { c.ntpServer = value; return true; }
+    if (key == "mdnsHost") { c.mdnsHost = value; return true; }
+    if (key == "rebootEnabled") { c.rebootEnabled = bool_from_text(value); return true; }
+    if (key == "rebootHour") return import_int_field(c.rebootHour, value);
+    if (key == "hbEnabled") { c.hbEnabled = bool_from_text(value); return true; }
+    if (key == "hbHour") return import_int_field(c.hbHour, value);
+    if (key == "smsHealthEnabled") { c.smsHealthEnabled = bool_from_text(value); return true; }
+    if (key == "smsHealthHour") return import_int_field(c.smsHealthHour, value);
+    if (key == "smsHealthNotify") { c.smsHealthNotify = bool_from_text(value); return true; }
+    if (key == "kaEnabled") { c.kaEnabled = bool_from_text(value); return true; }
+    if (key == "kaIntervalDays") return import_int_field(c.kaIntervalDays, value);
+    if (key == "kaAction") return import_u8_field(c.kaAction, value);
+    if (key == "kaTarget") { c.kaTarget = value; return true; }
+    if (key == "kaUrl") { c.kaUrl = value.empty() ? IDF_KEEPALIVE_DEFAULT_URL : value; return true; }
+    if (key == "kaProfile") { c.kaProfile = value; return true; }
+    if (key == "kaLastTime") return import_u32_field(c.kaLastTime, value);
+    if (key == "netLedEnabled") { c.netLedEnabled = bool_from_text(value); return true; }
+    if (key == "callNotifyEnabled") { c.callNotifyEnabled = bool_from_text(value); return true; }
+    if (key == "dataEnabled") { c.dataEnabled = bool_from_text(value); return true; }
+    if (key == "roamingEnabled") { c.roamingEnabled = bool_from_text(value); return true; }
+    if (key == "apn") { c.apn = value; return true; }
+    if (key == "operatorPlmn") { c.operatorPlmn = value; return true; }
+    if (key == "phoneNumber") { c.phoneNumber = value; return true; }
+    if (key.rfind("sim", 0) == 0 && key.size() > 4 && isdigit(static_cast<unsigned char>(key[3]))) {
         int idx = key[3] - '0';
-        if (idx < 0 || idx >= IDF_MAX_SIM_CREDENTIALS) return;
+        if (idx < 0 || idx >= IDF_MAX_SIM_CREDENTIALS) return false;
         std::string suffix = key.substr(4);
         IdfSimCredential& item = c.simCredentials[idx];
-        if (suffix == "Iccid") item.iccid = value;
-        else if (suffix == "Pin" && !is_redacted_secret(value)) item.pin = value;
-        else if (suffix == "Puk" && !is_redacted_secret(value)) item.puk = value;
-        else if (suffix == "PinMax") import_u8_field(item.pinMaxAttempts, value);
-        else if (suffix == "PukMax") import_u8_field(item.pukMaxAttempts, value);
-        else if (suffix == "PinFail") import_u8_field(item.pinFailedAttempts, value);
-        else if (suffix == "PukFail") import_u8_field(item.pukFailedAttempts, value);
+        if (suffix == "Iccid") { item.iccid = value; return true; }
+        if (suffix == "Pin" && !is_redacted_secret(value)) { item.pin = value; return true; }
+        if (suffix == "Puk" && !is_redacted_secret(value)) { item.puk = value; return true; }
+        if (suffix == "PinMax") return import_u8_field(item.pinMaxAttempts, value);
+        if (suffix == "PukMax") return import_u8_field(item.pukMaxAttempts, value);
+        if (suffix == "PinFail") return import_u8_field(item.pinFailedAttempts, value);
+        if (suffix == "PukFail") return import_u8_field(item.pukFailedAttempts, value);
+        return false;
     }
-    else if (key.rfind("st", 0) == 0 && key.size() > 3 && isdigit(static_cast<unsigned char>(key[2]))) {
+    if (key.rfind("st", 0) == 0 && key.size() > 3 && isdigit(static_cast<unsigned char>(key[2]))) {
         int idx = key[2] - '0';
-        if (idx < 0 || idx >= IDF_MAX_SCHED_TASKS) return;
+        if (idx < 0 || idx >= IDF_MAX_SCHED_TASKS) return false;
         std::string suffix = key.substr(3);
         IdfSchedTask& t = c.schedTasks[idx];
-        if (suffix == "En") t.enabled = bool_from_text(value);
-        else if (suffix == "Name") t.name = value;
-        else if (suffix == "Prof") t.profile = value;
-        else if (suffix == "Back") t.switchBack = bool_from_text(value);
-        else if (suffix == "Days") import_int_field(t.intervalDays, value);
-        else if (suffix == "Act") import_u8_field(t.action, value);
-        else if (suffix == "Tgt") t.target = value;
-        else if (suffix == "Pay") t.payload = value;
-        else if (suffix == "Time") import_int_field(t.startMinute, value);
-        else if (suffix == "Sys") t.checkSystem = bool_from_text(value);
-        else if (suffix == "Reply") t.checkReply = bool_from_text(value);
-        else if (suffix == "Sender") t.replySender = value;
-        else if (suffix == "Body") t.replyBody = value;
-        else if (suffix == "Timeout") import_int_field(t.replyTimeoutSec, value);
-        else if (suffix == "Last") import_u32_field(t.lastRun, value);
+        if (suffix == "En") { t.enabled = bool_from_text(value); return true; }
+        if (suffix == "Name") { t.name = value; return true; }
+        if (suffix == "Prof") { t.profile = value; return true; }
+        if (suffix == "Back") { t.switchBack = bool_from_text(value); return true; }
+        if (suffix == "Days") return import_int_field(t.intervalDays, value);
+        if (suffix == "Act") return import_u8_field(t.action, value);
+        if (suffix == "Tgt") { t.target = value; return true; }
+        if (suffix == "Pay") { t.payload = value; return true; }
+        if (suffix == "Time") return import_int_field(t.startMinute, value);
+        if (suffix == "Sys") { t.checkSystem = bool_from_text(value); return true; }
+        if (suffix == "Reply") { t.checkReply = bool_from_text(value); return true; }
+        if (suffix == "Sender") { t.replySender = value; return true; }
+        if (suffix == "Body") { t.replyBody = value; return true; }
+        if (suffix == "Timeout") return import_int_field(t.replyTimeoutSec, value);
+        if (suffix == "Last") return import_u32_field(t.lastRun, value);
+        return false;
     }
-    else if (key.rfind("push", 0) == 0) {
+    if (key.rfind("push", 0) == 0) {
         size_t pos = 4;
         int idx = 0;
         bool has_digit = false;
         while (pos < key.size() && isdigit(static_cast<unsigned char>(key[pos]))) {
             has_digit = true;
+            if (idx >= IDF_MAX_PUSH_CHANNELS) return false;  // 提前截断，杜绝超长数字触发 int 溢出 UB
             idx = idx * 10 + (key[pos] - '0');
             ++pos;
         }
-        if (!has_digit || idx < 0 || idx >= IDF_MAX_PUSH_CHANNELS) return;
+        if (!has_digit || idx < 0 || idx >= IDF_MAX_PUSH_CHANNELS) return false;
         std::string suffix = key.substr(pos);
         IdfPushChannel& ch = c.pushChannels[idx];
-        if (suffix == "en") ch.enabled = bool_from_text(value);
-        else if (suffix == "type") import_u8_field(ch.type, value);
-        else if (suffix == "url" && !is_redacted_secret(value)) ch.url = value;
-        else if (suffix == "name") ch.name = value.empty() ? channel_default_name(idx) : value;
-        else if (suffix == "k1" && !is_redacted_secret(value)) ch.key1 = value;
-        else if (suffix == "k2" && !is_redacted_secret(value)) ch.key2 = value;
-        else if (suffix == "body" && !is_redacted_secret(value)) ch.customBody = value;
+        if (suffix == "en") { ch.enabled = bool_from_text(value); return true; }
+        if (suffix == "type") return import_u8_field(ch.type, value);
+        if (suffix == "url" && !is_redacted_secret(value)) { ch.url = value; return true; }
+        if (suffix == "name") { ch.name = value.empty() ? channel_default_name(idx) : value; return true; }
+        if (suffix == "k1" && !is_redacted_secret(value)) { ch.key1 = value; return true; }
+        if (suffix == "k2" && !is_redacted_secret(value)) { ch.key2 = value; return true; }
+        if (suffix == "body" && !is_redacted_secret(value)) { ch.customBody = value; return true; }
+        return false;
     }
+    return false;
 }
 
 esp_err_t idf_config_import_text(const std::string& text, int* applied_count)
@@ -925,13 +967,9 @@ esp_err_t idf_config_import_text(const std::string& text, int* applied_count)
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t eq = line.find('=');
         if (eq != std::string::npos && eq > 0) {
-            std::string key = line.substr(0, eq);
+            std::string key = idf_util_trim_copy(line.substr(0, eq));
             std::string value = cfg_unescape(line.substr(eq + 1));
-            key.erase(0, key.find_first_not_of(" \t\r\n"));
-            size_t keep = key.find_last_not_of(" \t\r\n");
-            if (keep != std::string::npos) key.erase(keep + 1);
-            if (!key.empty()) {
-                apply_import_key(next, key, value);
+            if (!key.empty() && apply_import_key(next, key, value)) {
                 ++applied;
             }
         }
@@ -939,6 +977,9 @@ esp_err_t idf_config_import_text(const std::string& text, int* applied_count)
         pos = end + 1;
     }
 
+    if (idf_config_validate_forward_rules(next.forwardRules, nullptr) != ESP_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
     for (const auto& task : next.schedTasks) {
         if (!idf_config_validate_sched_task(task)) return ESP_ERR_INVALID_ARG;
     }
@@ -996,11 +1037,11 @@ esp_err_t idf_config_set_keepalive_last(uint32_t epoch)
         nvs_close(nvs);
     }
 
-    if (err == ESP_OK) {
-        xSemaphoreTake(s_config_mutex, portMAX_DELAY);
-        s_config.kaLastTime = epoch;
-        xSemaphoreGive(s_config_mutex);
-    }
+    // 同 idf_config_set_sched_last：NVS 写失败也保留本次运行标记，防止每小时重复保号扣费
+    xSemaphoreTake(s_config_mutex, portMAX_DELAY);
+    s_config.kaLastTime = epoch;
+    xSemaphoreGive(s_config_mutex);
+    if (err != ESP_OK) idf_logf("保号执行时间保存失败，仅保留本次运行标记: %s", esp_err_to_name(err));
     xSemaphoreGive(s_persist_mutex);
     return err;
 }
@@ -1033,9 +1074,11 @@ esp_err_t idf_config_set_sched_last(int index, uint32_t epoch)
     return err;
 }
 
-esp_err_t idf_config_set_net_led_enabled(bool enabled)
+esp_err_t idf_config_set_net_led_enabled(bool enabled);
+
+static esp_err_t save_single_bool_key(const char* key, bool IdfConfig::*field,
+                                      bool enabled, const char* label)
 {
-    // NET 灯只是一个布尔开关，单 key 写入即可；避免小表单走完整配置深拷贝/全量 NVS 回写
     esp_err_t err = ensure_config_mutex();
     if (err != ESP_OK) return err;
     if (xSemaphoreTake(s_persist_mutex, portMAX_DELAY) != pdTRUE) return ESP_ERR_TIMEOUT;
@@ -1043,48 +1086,31 @@ esp_err_t idf_config_set_net_led_enabled(bool enabled)
     nvs_handle_t nvs = 0;
     err = nvs_open("sms_config", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
-        err = nvs_set_u8(nvs, "netLed", enabled ? 1 : 0);
+        err = nvs_set_u8(nvs, key, enabled ? 1 : 0);
         if (err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
 
     if (err == ESP_OK) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
-        s_config.netLedEnabled = enabled;
+        s_config.*field = enabled;
         xSemaphoreGive(s_config_mutex);
     } else {
-        ESP_LOGE(TAG, "保存 NET 指示灯配置失败: %s", esp_err_to_name(err));
-        idf_logf("保存 NET 指示灯配置失败: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "保存 %s 配置失败: %s", label, esp_err_to_name(err));
+        idf_logf("保存 %s 配置失败: %s", label, esp_err_to_name(err));
     }
     xSemaphoreGive(s_persist_mutex);
     return err;
 }
 
+esp_err_t idf_config_set_net_led_enabled(bool enabled)
+{
+    return save_single_bool_key("netLed", &IdfConfig::netLedEnabled, enabled, "NET 指示灯");
+}
+
 esp_err_t idf_config_set_call_notify_enabled(bool enabled)
 {
-    // 来电通知同样是单布尔开关，单 key 写入即可，避免小表单走全量 NVS 回写
-    esp_err_t err = ensure_config_mutex();
-    if (err != ESP_OK) return err;
-    if (xSemaphoreTake(s_persist_mutex, portMAX_DELAY) != pdTRUE) return ESP_ERR_TIMEOUT;
-
-    nvs_handle_t nvs = 0;
-    err = nvs_open("sms_config", NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_set_u8(nvs, "callNotify", enabled ? 1 : 0);
-        if (err == ESP_OK) err = nvs_commit(nvs);
-        nvs_close(nvs);
-    }
-
-    if (err == ESP_OK) {
-        xSemaphoreTake(s_config_mutex, portMAX_DELAY);
-        s_config.callNotifyEnabled = enabled;
-        xSemaphoreGive(s_config_mutex);
-    } else {
-        ESP_LOGE(TAG, "保存来电通知配置失败: %s", esp_err_to_name(err));
-        idf_logf("保存来电通知配置失败: %s", esp_err_to_name(err));
-    }
-    xSemaphoreGive(s_persist_mutex);
-    return err;
+    return save_single_bool_key("callNotify", &IdfConfig::callNotifyEnabled, enabled, "来电通知");
 }
 
 // 历史 WiFi 全槽位落盘：槽位 0 写旧键(OTA 回滚兼容)，其余写 wifiNSsid/wifiNPass
@@ -1099,6 +1125,65 @@ static esp_err_t write_wifi_networks(nvs_handle_t nvs, const IdfWifiNetwork nets
         if (err != ESP_OK) break;
         snprintf(key, sizeof(key), "wifi%dPass", i);
         err = write_str(nvs, key, nets[i].pass);
+    }
+    return err;
+}
+
+static esp_err_t write_sim_credentials(nvs_handle_t nvs, const IdfSimCredential creds[IDF_MAX_SIM_CREDENTIALS])
+{
+    esp_err_t err = ESP_OK;
+    for (int i = 0; err == ESP_OK && i < IDF_MAX_SIM_CREDENTIALS; ++i) {
+        char key[20];
+        const IdfSimCredential& item = creds[i];
+        snprintf(key, sizeof(key), "sim%dIccid", i); err = write_str(nvs, key, item.iccid);
+        snprintf(key, sizeof(key), "sim%dPin", i); if (err == ESP_OK) err = write_str(nvs, key, item.pin);
+        snprintf(key, sizeof(key), "sim%dPuk", i); if (err == ESP_OK) err = write_str(nvs, key, item.puk);
+        snprintf(key, sizeof(key), "sim%dPinMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinMaxAttempts);
+        snprintf(key, sizeof(key), "sim%dPukMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukMaxAttempts);
+        snprintf(key, sizeof(key), "sim%dPinFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinFailedAttempts);
+        snprintf(key, sizeof(key), "sim%dPukFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukFailedAttempts);
+    }
+    return err;
+}
+
+static esp_err_t write_push_channels(nvs_handle_t nvs, const IdfPushChannel channels[IDF_MAX_PUSH_CHANNELS])
+{
+    esp_err_t err = ESP_OK;
+    for (int i = 0; err == ESP_OK && i < IDF_MAX_PUSH_CHANNELS; ++i) {
+        char key[24];
+        const IdfPushChannel& ch = channels[i];
+        snprintf(key, sizeof(key), "push%den", i); err = nvs_set_u8(nvs, key, ch.enabled ? 1 : 0);
+        snprintf(key, sizeof(key), "push%dtype", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, ch.type);
+        snprintf(key, sizeof(key), "push%durl", i); if (err == ESP_OK) err = write_str(nvs, key, ch.url);
+        snprintf(key, sizeof(key), "push%dname", i); if (err == ESP_OK) err = write_str(nvs, key, ch.name);
+        snprintf(key, sizeof(key), "push%dk1", i); if (err == ESP_OK) err = write_str(nvs, key, ch.key1);
+        snprintf(key, sizeof(key), "push%dk2", i); if (err == ESP_OK) err = write_str(nvs, key, ch.key2);
+        snprintf(key, sizeof(key), "push%dbody", i); if (err == ESP_OK) err = write_str(nvs, key, ch.customBody);
+    }
+    return err;
+}
+
+static esp_err_t write_sched_tasks(nvs_handle_t nvs, const IdfSchedTask tasks[IDF_MAX_SCHED_TASKS])
+{
+    esp_err_t err = ESP_OK;
+    for (int i = 0; err == ESP_OK && i < IDF_MAX_SCHED_TASKS; ++i) {
+        char key[16];
+        const IdfSchedTask& t = tasks[i];
+        snprintf(key, sizeof(key), "st%dEn", i); err = nvs_set_u8(nvs, key, t.enabled ? 1 : 0);
+        snprintf(key, sizeof(key), "st%dName", i); if (err == ESP_OK) err = write_str(nvs, key, t.name);
+        snprintf(key, sizeof(key), "st%dProf", i); if (err == ESP_OK) err = write_str(nvs, key, t.profile);
+        snprintf(key, sizeof(key), "st%dBack", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, t.switchBack ? 1 : 0);
+        snprintf(key, sizeof(key), "st%dDays", i); if (err == ESP_OK) err = nvs_set_i32(nvs, key, t.intervalDays);
+        snprintf(key, sizeof(key), "st%dAct", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, t.action);
+        snprintf(key, sizeof(key), "st%dTgt", i); if (err == ESP_OK) err = write_str(nvs, key, t.target);
+        snprintf(key, sizeof(key), "st%dPay", i); if (err == ESP_OK) err = write_str(nvs, key, t.payload);
+        snprintf(key, sizeof(key), "st%dTime", i); if (err == ESP_OK) err = nvs_set_i32(nvs, key, t.startMinute);
+        snprintf(key, sizeof(key), "st%dSys", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, t.checkSystem ? 1 : 0);
+        snprintf(key, sizeof(key), "st%dReply", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, t.checkReply ? 1 : 0);
+        snprintf(key, sizeof(key), "st%dSender", i); if (err == ESP_OK) err = write_str(nvs, key, t.replySender);
+        snprintf(key, sizeof(key), "st%dBody", i); if (err == ESP_OK) err = write_str(nvs, key, t.replyBody);
+        snprintf(key, sizeof(key), "st%dTimeout", i); if (err == ESP_OK) err = nvs_set_i32(nvs, key, t.replyTimeoutSec);
+        snprintf(key, sizeof(key), "st%dLast", i); if (err == ESP_OK) err = nvs_set_u32(nvs, key, t.lastRun);
     }
     return err;
 }
@@ -1150,59 +1235,9 @@ static esp_err_t save_config_to_nvs(const IdfConfig& c)
     if (err == ESP_OK) err = write_str(nvs, "apn", c.apn);
     if (err == ESP_OK) err = write_str(nvs, "opPlmn", c.operatorPlmn);
     if (err == ESP_OK) err = write_str(nvs, "phoneNum", c.phoneNumber);
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_SIM_CREDENTIALS; ++i) {
-        char key[20];
-        const IdfSimCredential& item = c.simCredentials[i];
-        snprintf(key, sizeof(key), "sim%dIccid", i); err = write_str(nvs, key, item.iccid);
-        snprintf(key, sizeof(key), "sim%dPin", i); if (err == ESP_OK) err = write_str(nvs, key, item.pin);
-        snprintf(key, sizeof(key), "sim%dPuk", i); if (err == ESP_OK) err = write_str(nvs, key, item.puk);
-        snprintf(key, sizeof(key), "sim%dPinMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinMaxAttempts);
-        snprintf(key, sizeof(key), "sim%dPukMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukMaxAttempts);
-        snprintf(key, sizeof(key), "sim%dPinFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinFailedAttempts);
-        snprintf(key, sizeof(key), "sim%dPukFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukFailedAttempts);
-    }
-
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_PUSH_CHANNELS; ++i) {
-        char prefix[12];
-        snprintf(prefix, sizeof(prefix), "push%d", i);
-        auto key = [&](const char* suffix) {
-            char buf[24];
-            snprintf(buf, sizeof(buf), "%s%s", prefix, suffix);
-            return std::string(buf);
-        };
-        const IdfPushChannel& ch = c.pushChannels[i];
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("en").c_str(), ch.enabled ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("type").c_str(), ch.type);
-        if (err == ESP_OK) err = write_str(nvs, key("url").c_str(), ch.url);
-        if (err == ESP_OK) err = write_str(nvs, key("name").c_str(), ch.name);
-        if (err == ESP_OK) err = write_str(nvs, key("k1").c_str(), ch.key1);
-        if (err == ESP_OK) err = write_str(nvs, key("k2").c_str(), ch.key2);
-        if (err == ESP_OK) err = write_str(nvs, key("body").c_str(), ch.customBody);
-    }
-
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_SCHED_TASKS; ++i) {
-        auto key = [&](const char* suffix) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "st%d%s", i, suffix);
-            return std::string(buf);
-        };
-        const IdfSchedTask& t = c.schedTasks[i];
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("En").c_str(), t.enabled ? 1 : 0);
-        if (err == ESP_OK) err = write_str(nvs, key("Name").c_str(), t.name);
-        if (err == ESP_OK) err = write_str(nvs, key("Prof").c_str(), t.profile);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Back").c_str(), t.switchBack ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Days").c_str(), t.intervalDays);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Act").c_str(), t.action);
-        if (err == ESP_OK) err = write_str(nvs, key("Tgt").c_str(), t.target);
-        if (err == ESP_OK) err = write_str(nvs, key("Pay").c_str(), t.payload);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Time").c_str(), t.startMinute);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Sys").c_str(), t.checkSystem ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Reply").c_str(), t.checkReply ? 1 : 0);
-        if (err == ESP_OK) err = write_str(nvs, key("Sender").c_str(), t.replySender);
-        if (err == ESP_OK) err = write_str(nvs, key("Body").c_str(), t.replyBody);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Timeout").c_str(), t.replyTimeoutSec);
-        if (err == ESP_OK) err = nvs_set_u32(nvs, key("Last").c_str(), t.lastRun);
-    }
+    if (err == ESP_OK) err = write_sim_credentials(nvs, c.simCredentials);
+    if (err == ESP_OK) err = write_push_channels(nvs, c.pushChannels);
+    if (err == ESP_OK) err = write_sched_tasks(nvs, c.schedTasks);
 
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
@@ -1395,14 +1430,14 @@ esp_err_t idf_config_save_wifi_networks(const IdfWifiNetwork nets_in[IDF_MAX_WIF
 
 esp_err_t idf_config_save_account(const std::string& user, const std::string& pass)
 {
-    esp_err_t mutex_err = ensure_config_mutex();
-    if (mutex_err != ESP_OK) return mutex_err;
-
     std::string next_user = user;
     std::string next_pass = pass;
     limit_utf8_bytes(next_user, 64);
     limit_utf8_bytes(next_pass, 128);
 
+    nvs_handle_t nvs = 0;
+    esp_err_t err = begin_field_save(&nvs);
+    if (err != ESP_OK) return err;
     if (is_blank(next_user) || is_blank(next_pass)) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
         if (is_blank(next_user)) next_user = s_config.webUser;
@@ -1412,10 +1447,7 @@ esp_err_t idf_config_save_account(const std::string& user, const std::string& pa
     if (is_blank(next_user)) next_user = IDF_DEFAULT_WEB_USER;
     if (is_blank(next_pass)) next_pass = IDF_DEFAULT_WEB_PASS;
 
-    nvs_handle_t nvs = 0;
-    esp_err_t err = begin_field_save(&nvs);
-    if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = write_str(nvs, "webUser", next_user);
+    err = write_str(nvs, "webUser", next_user);
     if (err == ESP_OK) err = write_str(nvs, "webPass", next_pass);
     err = commit_field_save(nvs, err, "管理账号");
     if (err == ESP_OK) {
@@ -1437,7 +1469,7 @@ esp_err_t idf_config_save_time(int tz_offset_min, const std::string& ntp_server)
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = nvs_set_i32(nvs, "tzMin", next_tz);
+    err = nvs_set_i32(nvs, "tzMin", next_tz);
     if (err == ESP_OK) err = write_str(nvs, "ntpSrv", next_ntp);
     err = commit_field_save(nvs, err, "时间设置");
     if (err == ESP_OK) {
@@ -1474,10 +1506,7 @@ esp_err_t idf_config_save_email(bool enabled, const std::string& server, int por
                                 const std::string& user, const std::string& pass,
                                 const std::string& send_to, bool preserve_blank_pass)
 {
-    esp_err_t mutex_err = ensure_config_mutex();
-    if (mutex_err != ESP_OK) return mutex_err;
-
-    std::string next_server = trim_copy(server);
+    std::string next_server = idf_util_trim_copy(server);
     std::string next_user = user;
     std::string next_pass = pass;
     std::string next_send_to = send_to;
@@ -1487,16 +1516,15 @@ esp_err_t idf_config_save_email(bool enabled, const std::string& server, int por
     limit_utf8_bytes(next_pass, 256);
     limit_utf8_bytes(next_send_to, 256);
 
+    nvs_handle_t nvs = 0;
+    esp_err_t err = begin_field_save(&nvs);
+    if (err != ESP_OK) return err;
     if (preserve_blank_pass && is_blank(next_pass)) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
         next_pass = s_config.smtpPass;
         xSemaphoreGive(s_config_mutex);
     }
-
-    nvs_handle_t nvs = 0;
-    esp_err_t err = begin_field_save(&nvs);
-    if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = write_str(nvs, "smtpServer", next_server);
+    err = write_str(nvs, "smtpServer", next_server);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "smtpPort", next_port);
     if (err == ESP_OK) err = write_str(nvs, "smtpUser", next_user);
     if (err == ESP_OK) err = write_str(nvs, "smtpPass", next_pass);
@@ -1520,16 +1548,12 @@ esp_err_t idf_config_save_email(bool enabled, const std::string& server, int por
 static void normalize_push_channel_for_save(IdfPushChannel& ch, int index)
 {
     ch.type = (ch.type >= 1 && ch.type <= 10) ? ch.type : 1;
-    ch.url = trim_copy(ch.url);
-    ch.name = trim_copy(ch.name);
-    ch.key1 = trim_copy(ch.key1);
-    ch.key2 = trim_copy(ch.key2);
+    ch.url = idf_util_trim_copy(ch.url);
+    ch.name = idf_util_trim_copy(ch.name);
+    ch.key1 = idf_util_trim_copy(ch.key1);
+    ch.key2 = idf_util_trim_copy(ch.key2);
     if (ch.name.empty()) ch.name = channel_default_name(index);
-    if (ch.type == 2 && ch.key1.empty() && !ch.url.empty() && !looks_like_url(ch.url)) {
-        ch.key1 = ch.url;
-        ch.url.clear();
-    }
-    if (ch.type == 6 && ch.key1.empty() && !ch.url.empty() && !looks_like_url(ch.url)) {
+    if ((ch.type == 2 || ch.type == 6) && ch.key1.empty() && !ch.url.empty() && !looks_like_url(ch.url)) {
         ch.key1 = ch.url;
         ch.url.clear();
     }
@@ -1551,24 +1575,8 @@ esp_err_t idf_config_save_push(bool enabled, const IdfPushChannel channels[IDF_M
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "pushEn", enabled ? 1 : 0);
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_PUSH_CHANNELS; ++i) {
-        char prefix[12];
-        snprintf(prefix, sizeof(prefix), "push%d", i);
-        auto key = [&](const char* suffix) {
-            char buf[24];
-            snprintf(buf, sizeof(buf), "%s%s", prefix, suffix);
-            return std::string(buf);
-        };
-        const IdfPushChannel& ch = next[i];
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("en").c_str(), ch.enabled ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("type").c_str(), ch.type);
-        if (err == ESP_OK) err = write_str(nvs, key("url").c_str(), ch.url);
-        if (err == ESP_OK) err = write_str(nvs, key("name").c_str(), ch.name);
-        if (err == ESP_OK) err = write_str(nvs, key("k1").c_str(), ch.key1);
-        if (err == ESP_OK) err = write_str(nvs, key("k2").c_str(), ch.key2);
-        if (err == ESP_OK) err = write_str(nvs, key("body").c_str(), ch.customBody);
-    }
+    err = nvs_set_u8(nvs, "pushEn", enabled ? 1 : 0);
+    if (err == ESP_OK) err = write_push_channels(nvs, next);
     err = commit_field_save(nvs, err, "推送通道");
     if (err == ESP_OK) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
@@ -1590,7 +1598,7 @@ esp_err_t idf_config_save_filter(const std::string& admin_phone, const std::stri
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = write_str(nvs, "adminPhone", next_admin);
+    err = write_str(nvs, "adminPhone", next_admin);
     if (err == ESP_OK) err = write_str(nvs, "numBlkList", next_blacklist);
     err = commit_field_save(nvs, err, "权限与过滤");
     if (err == ESP_OK) {
@@ -1613,7 +1621,7 @@ esp_err_t idf_config_save_forward_rules(const std::string& rules)
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = write_str(nvs, "fwdRules", next_rules);
+    err = write_str(nvs, "fwdRules", next_rules);
     err = commit_field_save(nvs, err, "转发规则");
     if (err == ESP_OK) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
@@ -1628,21 +1636,11 @@ esp_err_t idf_config_save_keepalive(bool enabled, int interval_days, uint8_t act
                                     const std::string& target, const std::string& url,
                                     const std::string& profile)
 {
-    esp_err_t mutex_err = ensure_config_mutex();
-    if (mutex_err != ESP_OK) return mutex_err;
-
     int next_days = interval_days;
     uint8_t next_action = action;
-    if (next_days < 1 || next_days > 3650 || next_action > 3) {
-        xSemaphoreTake(s_config_mutex, portMAX_DELAY);
-        if (next_days < 1 || next_days > 3650) next_days = s_config.kaIntervalDays;
-        if (next_action > 3) next_action = s_config.kaAction <= 3 ? s_config.kaAction : 1;
-        xSemaphoreGive(s_config_mutex);
-    }
-
     std::string next_target = target;
     std::string next_url = url.empty() ? std::string(IDF_KEEPALIVE_DEFAULT_URL) : url;
-    std::string next_profile = trim_copy(profile);
+    std::string next_profile = idf_util_trim_copy(profile);
     limit_utf8_bytes(next_target, 64);
     limit_utf8_bytes(next_url, 256);
     limit_utf8_bytes(next_profile, 64);
@@ -1650,7 +1648,13 @@ esp_err_t idf_config_save_keepalive(bool enabled, int interval_days, uint8_t act
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "kaEn", enabled ? 1 : 0);
+    if (next_days < 1 || next_days > 3650 || next_action > 3) {
+        xSemaphoreTake(s_config_mutex, portMAX_DELAY);
+        if (next_days < 1 || next_days > 3650) next_days = s_config.kaIntervalDays;
+        if (next_action > 3) next_action = s_config.kaAction <= 3 ? s_config.kaAction : 1;
+        xSemaphoreGive(s_config_mutex);
+    }
+    err = nvs_set_u8(nvs, "kaEn", enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "kaDays", next_days);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "kaAct", next_action);
     if (err == ESP_OK) err = write_str(nvs, "kaTarget", next_target);
@@ -1683,7 +1687,7 @@ esp_err_t idf_config_save_system_schedule(bool reboot_enabled, int reboot_hour,
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "rbEn", reboot_enabled ? 1 : 0);
+    err = nvs_set_u8(nvs, "rbEn", reboot_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "rbHour", next_reboot_hour);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "hbEn", hb_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(nvs, "hbHour", next_hb_hour);
@@ -1728,12 +1732,15 @@ bool idf_config_validate_sched_task(const IdfSchedTask& t, std::string* message)
 
 esp_err_t idf_config_save_sched_tasks(const IdfSchedTask tasks[IDF_MAX_SCHED_TASKS])
 {
-    esp_err_t mutex_err = ensure_config_mutex();
-    if (mutex_err != ESP_OK) return mutex_err;
-
     for (int i = 0; i < IDF_MAX_SCHED_TASKS; ++i) {
         if (!idf_config_validate_sched_task(tasks[i])) return ESP_ERR_INVALID_ARG;
     }
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = begin_field_save(&nvs);
+    if (err != ESP_OK) return err;
+
+    // 必须在持有 s_persist_mutex 后再读 s_config.lastRun，避免覆盖后台调度器刚提交的新执行时间
     IdfSchedTask next[IDF_MAX_SCHED_TASKS];
     bool was_enabled[IDF_MAX_SCHED_TASKS] = {};
     uint32_t last_run[IDF_MAX_SCHED_TASKS] = {};
@@ -1759,32 +1766,7 @@ esp_err_t idf_config_save_sched_tasks(const IdfSchedTask tasks[IDF_MAX_SCHED_TAS
         }
     }
 
-    nvs_handle_t nvs = 0;
-    esp_err_t err = begin_field_save(&nvs);
-    if (err != ESP_OK) return err;
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_SCHED_TASKS; ++i) {
-        auto key = [&](const char* suffix) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "st%d%s", i, suffix);
-            return std::string(buf);
-        };
-        const IdfSchedTask& t = next[i];
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("En").c_str(), t.enabled ? 1 : 0);
-        if (err == ESP_OK) err = write_str(nvs, key("Name").c_str(), t.name);
-        if (err == ESP_OK) err = write_str(nvs, key("Prof").c_str(), t.profile);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Back").c_str(), t.switchBack ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Days").c_str(), t.intervalDays);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Act").c_str(), t.action);
-        if (err == ESP_OK) err = write_str(nvs, key("Tgt").c_str(), t.target);
-        if (err == ESP_OK) err = write_str(nvs, key("Pay").c_str(), t.payload);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Time").c_str(), t.startMinute);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Sys").c_str(), t.checkSystem ? 1 : 0);
-        if (err == ESP_OK) err = nvs_set_u8(nvs, key("Reply").c_str(), t.checkReply ? 1 : 0);
-        if (err == ESP_OK) err = write_str(nvs, key("Sender").c_str(), t.replySender);
-        if (err == ESP_OK) err = write_str(nvs, key("Body").c_str(), t.replyBody);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, key("Timeout").c_str(), t.replyTimeoutSec);
-        if (err == ESP_OK) err = nvs_set_u32(nvs, key("Last").c_str(), t.lastRun);
-    }
+    err = write_sched_tasks(nvs, next);
     err = commit_field_save(nvs, err, "自定义定时任务");
     if (err == ESP_OK) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
@@ -1838,9 +1820,7 @@ esp_err_t idf_config_save_sim(bool data_enabled, bool roaming_enabled, const std
         for (const auto& old : current.credentials) {
             if (old.iccid != next_credentials[i].iccid) continue;
             if (next_credentials[i].pin.empty()) next_credentials[i].pin = old.pin;
-            else if (next_credentials[i].pin != old.pin) next_credentials[i].pinFailedAttempts = 0;
             if (next_credentials[i].puk.empty()) next_credentials[i].puk = old.puk;
-            else if (next_credentials[i].puk != old.puk) next_credentials[i].pukFailedAttempts = 0;
             if (!reset_pin && next_credentials[i].pin == old.pin) next_credentials[i].pinFailedAttempts = old.pinFailedAttempts;
             if (!reset_puk && next_credentials[i].puk == old.puk) next_credentials[i].pukFailedAttempts = old.pukFailedAttempts;
             break;
@@ -1851,22 +1831,12 @@ esp_err_t idf_config_save_sim(bool data_enabled, bool roaming_enabled, const std
                                                           next_credentials[i].pukMaxAttempts);
     }
 
-    if (err == ESP_OK) err = nvs_set_u8(nvs, "dataEn", data_enabled ? 1 : 0);
+    err = nvs_set_u8(nvs, "dataEn", data_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "roamEn", roaming_enabled ? 1 : 0);
     if (err == ESP_OK) err = write_str(nvs, "apn", next_apn);
     if (err == ESP_OK) err = write_str(nvs, "opPlmn", next_operator);
     if (err == ESP_OK) err = write_str(nvs, "phoneNum", next_phone);
-    for (int i = 0; err == ESP_OK && i < IDF_MAX_SIM_CREDENTIALS; ++i) {
-        char key[20];
-        const IdfSimCredential& item = next_credentials[i];
-        snprintf(key, sizeof(key), "sim%dIccid", i); err = write_str(nvs, key, item.iccid);
-        snprintf(key, sizeof(key), "sim%dPin", i); if (err == ESP_OK) err = write_str(nvs, key, item.pin);
-        snprintf(key, sizeof(key), "sim%dPuk", i); if (err == ESP_OK) err = write_str(nvs, key, item.puk);
-        snprintf(key, sizeof(key), "sim%dPinMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinMaxAttempts);
-        snprintf(key, sizeof(key), "sim%dPukMax", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukMaxAttempts);
-        snprintf(key, sizeof(key), "sim%dPinFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pinFailedAttempts);
-        snprintf(key, sizeof(key), "sim%dPukFail", i); if (err == ESP_OK) err = nvs_set_u8(nvs, key, item.pukFailedAttempts);
-    }
+    if (err == ESP_OK) err = write_sim_credentials(nvs, next_credentials);
     err = commit_field_save(nvs, err, "蜂窝设置");
     if (err == ESP_OK) {
         xSemaphoreTake(s_config_mutex, portMAX_DELAY);
@@ -1889,19 +1859,21 @@ esp_err_t idf_config_record_sim_unlock_result(const std::string& iccid, bool puk
     nvs_handle_t nvs = 0;
     esp_err_t err = begin_field_save(&nvs);
     if (err != ESP_OK) return err;
-    IdfConfig current = config_snapshot();
+    // 直接锁内扫描 5 项凭据，避免在 8KB 栈的模组任务中全量深拷贝 IdfConfig
     int index = -1;
     uint8_t value = 0;
+    xSemaphoreTake(s_config_mutex, portMAX_DELAY);
     for (int i = 0; i < IDF_MAX_SIM_CREDENTIALS; ++i) {
-        if (current.simCredentials[i].iccid != key_iccid) continue;
+        if (s_config.simCredentials[i].iccid != key_iccid) continue;
         index = i;
-        uint8_t old = puk ? current.simCredentials[i].pukFailedAttempts
-                          : current.simCredentials[i].pinFailedAttempts;
-        uint8_t limit = puk ? current.simCredentials[i].pukMaxAttempts
-                            : current.simCredentials[i].pinMaxAttempts;
+        uint8_t old = puk ? s_config.simCredentials[i].pukFailedAttempts
+                          : s_config.simCredentials[i].pinFailedAttempts;
+        uint8_t limit = puk ? s_config.simCredentials[i].pukMaxAttempts
+                            : s_config.simCredentials[i].pinMaxAttempts;
         value = success ? 0 : std::min<uint8_t>(static_cast<uint8_t>(old + 1), limit);
         break;
     }
+    xSemaphoreGive(s_config_mutex);
     if (index < 0) {
         nvs_close(nvs);
         xSemaphoreGive(s_persist_mutex);

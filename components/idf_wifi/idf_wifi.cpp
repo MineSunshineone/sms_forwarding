@@ -25,15 +25,20 @@
 #include "freertos/task.h"
 #include "idf_log.h"
 #include "idf_util.h"
+#include "sdkconfig.h"
 #include "apps/esp_sntp.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+
+#ifndef CONFIG_SMS_PROVISION_BUTTON_PIN
+#define CONFIG_SMS_PROVISION_BUTTON_PIN 9
+#endif
 
 static const char* TAG = "idf_wifi";
 static constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 static constexpr int WIFI_CONNECT_TIMEOUT_MS = 20000;
 static constexpr const char* AP_SSID_PREFIX = "SMS-Forwarder-";
-static constexpr gpio_num_t PROVISION_BUTTON_PIN = GPIO_NUM_9;
+static constexpr gpio_num_t PROVISION_BUTTON_PIN = static_cast<gpio_num_t>(CONFIG_SMS_PROVISION_BUTTON_PIN);
 static constexpr uint32_t PROVISION_BUTTON_HOLD_MS = 5000;
 static constexpr uint16_t WIFI_SCAN_RECORD_LIMIT = 40;
 
@@ -143,7 +148,7 @@ static void cleanup_wifi_start_resources(bool wifi_inited,
                                          bool ip_event_registered)
 {
     if (ip_event_registered) {
-        esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler);
+        esp_event_handler_unregister(IP_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler);
     }
     if (wifi_event_registered) {
         esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler);
@@ -326,6 +331,15 @@ static void wifi_event_handler(void*, esp_event_base_t event_base, int32_t event
         }
         return;
     }
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+        s_sta_connected.store(false, std::memory_order_relaxed);
+        if (s_wifi_event_group) {
+            xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        }
+        ESP_LOGW(TAG, "STA 丢失 IP 租约，等待重连/重新获取 IP");
+        idf_log_line("WiFi 丢失 IP，等待恢复连接");
+        return;
+    }
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         auto* event = static_cast<ip_event_got_ip_t*>(event_data);
         s_sta_connected.store(true, std::memory_order_relaxed);
@@ -384,18 +398,35 @@ static void wifi_remember_task(void*)
 static void reconnect_watchdog_cb(void*)
 {
     if (!s_started.load(std::memory_order_relaxed) || !sta_can_connect()) return;
-    if (s_sta_connected.load(std::memory_order_relaxed)) return;
-    static uint32_t tick = 0;  // esp_timer 回调串行执行，无并发
+    static uint32_t conn_busy_streak = 0;  // esp_timer 回调串行执行，无并发
+    if (s_sta_connected.load(std::memory_order_relaxed)) {
+        conn_busy_streak = 0;
+        return;
+    }
+    static uint32_t tick = 0;
     ++tick;
     // 配网热点开启时降频到 60s：连接尝试会把 STA 拉去跑信道，影响 AP 客户端与扫描
     if (ap_state_snapshot().mode && (tick % 4) != 0) return;
     if (idf_config_wifi_network_count() > 1) {
+        conn_busy_streak = 0;
         start_wifi_select_once();  // 扫描(约 2-3s)在独立小任务里做，不阻塞 esp_timer
         return;
     }
     esp_err_t err = esp_wifi_connect();
-    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
-        ESP_LOGW(TAG, "看门狗重连发起失败: %s", esp_err_to_name(err));
+    if (err == ESP_ERR_WIFI_CONN) {
+        // 连续 60s 卡在"正在连接"说明驱动或 DHCP 状态异常，主动断开重置一次连接状态机
+        if (++conn_busy_streak >= 4) {
+            conn_busy_streak = 0;
+            ESP_LOGW(TAG, "WiFi 持续卡在连接态，重置 STA 连接");
+            idf_log_line("WiFi 连接异常卡滞，已主动重连");
+            esp_wifi_disconnect();
+            esp_wifi_connect();
+        }
+    } else {
+        conn_busy_streak = 0;
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "看门狗重连发起失败: %s", esp_err_to_name(err));
+        }
     }
 }
 
@@ -1091,7 +1122,7 @@ esp_err_t idf_wifi_start(const IdfConfig& config)
         return err;
     }
     wifi_event_registered = true;
-    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, nullptr);
+    err = esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "IP_EVENT handler register failed: %s", esp_err_to_name(err));
         idf_logf("IP 事件处理器注册失败: %s", esp_err_to_name(err));
@@ -1292,8 +1323,8 @@ IdfWifiStatus idf_wifi_get_status(void)
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) s.mac = mac_to_string(mac);
 
     wifi_ap_record_t ap = {};
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        s.staConnected = true;
+    const bool ap_associated = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    if (ap_associated) {
         s.ssid = reinterpret_cast<const char*>(ap.ssid);
         s.rssi = ap.rssi;
         s.channel = ap.primary;
@@ -1306,6 +1337,8 @@ IdfWifiStatus idf_wifi_get_status(void)
         s.gw = ip4_to_string(ip.gw);
         s.mask = ip4_to_string(ip.netmask);
     }
+    // 仅在 L2 已关联且已获得有效 IPv4 时视为已连接，与 IP_EVENT_STA_GOT_IP 及 /apstatus 语义统一
+    s.staConnected = ap_associated && !s.ip.empty();
 
     esp_netif_dns_info_t dns = {};
     if (s_sta_netif && esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&

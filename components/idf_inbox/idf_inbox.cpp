@@ -16,11 +16,11 @@
 
 static const char* TAG = "idf_inbox";
 
-// 收件箱只是网页速览缓存，完整内容已转发到推送/邮件。
-// 50×1024B 的旧配额最坏 ~73KB 堆，会挤掉 TLS 握手所需的 ~40KB 连续内存。
+// 收件箱是网页速览与开机续传缓存：512B UTF-8 可容纳约 170 汉字，覆盖多数 2-3 段长短信，
+// 避免规则测试/手动重发过早截断，同时最坏堆占约 26KB 仍远低于旧 50×1024B 配额。
 static constexpr size_t INBOX_MAX = 50;
 static constexpr size_t SENT_MAX = 10;
-static constexpr size_t BODY_MAX = 320;
+static constexpr size_t BODY_MAX = 512;
 
 // 短信本地留存：独立 NVS 分区(partitions_ota_1m6.csv 里的 smsdata，640KB)。
 // 每条短信存成一个 key(m<id>/t<id>)：新增写一条、转发完改一条、淘汰/删除擦一条，
@@ -34,9 +34,40 @@ struct InboxSlot : IdfInboxEntry {
     bool deleted = false;
 };
 
+struct SentSlot : IdfSentEntry {
+    bool deleted = false;
+};
+
+static IdfInboxStatus decode_inbox_status(uint8_t raw)
+{
+    switch (raw) {
+        case IDF_INBOX_PENDING: return IDF_INBOX_PENDING;
+        case IDF_INBOX_FORWARDED: return IDF_INBOX_FORWARDED;
+        case IDF_INBOX_DROPPED: return IDF_INBOX_DROPPED;
+        case IDF_INBOX_FAILED: return IDF_INBOX_FAILED;
+        default: return IDF_INBOX_FORWARDED;  // 旧版本非 0 均表示已处理
+    }
+}
+
+static const char* inbox_status_name(IdfInboxStatus st)
+{
+    switch (st) {
+        case IDF_INBOX_PENDING: return "pending";
+        case IDF_INBOX_FORWARDED: return "forwarded";
+        case IDF_INBOX_DROPPED: return "dropped";
+        case IDF_INBOX_FAILED: return "failed";
+        default: return "pending";
+    }
+}
+
+static bool inbox_status_done(IdfInboxStatus st)
+{
+    return st == IDF_INBOX_FORWARDED || st == IDF_INBOX_DROPPED;
+}
+
 static SemaphoreHandle_t s_mutex = nullptr;
 static std::array<InboxSlot, INBOX_MAX> s_inbox;
-static std::array<IdfSentEntry, SENT_MAX> s_sent;
+static std::array<SentSlot, SENT_MAX> s_sent;
 static size_t s_inbox_head = 0;
 static size_t s_inbox_filled = 0;
 static uint32_t s_inbox_seq = 0;
@@ -88,7 +119,7 @@ static void persist_inbox_entry(const InboxSlot& e)
     std::string blob;
     blob.reserve(16 + e.sender.size() + e.ts.size() + e.text.size());
     blob_put_u8(blob, BLOB_VERSION);
-    blob_put_u8(blob, e.forwarded ? 1 : 0);
+    blob_put_u8(blob, static_cast<uint8_t>(e.status));
     blob_put_u32(blob, e.id);
     blob_put_u32(blob, e.recvEpoch);
     blob_put_str(blob, e.sender, false);
@@ -171,14 +202,15 @@ static void load_inbox_from_flash()
     for_each_blob(NS_INBOX, s_inbox_nvs, [&](const uint8_t* p, size_t n) -> bool {
         BlobReader r{p, n};
         uint8_t ver = r.u8();
-        bool forwarded = r.u8() != 0;
+        IdfInboxStatus status = decode_inbox_status(r.u8());
         IdfInboxEntry e;
         e.id = r.u32();
         e.recvEpoch = r.u32();
         e.sender = r.str(false);
         e.ts = r.str(false);
         e.text = r.str(true);
-        e.forwarded = forwarded;
+        e.status = status;
+        e.forwarded = inbox_status_done(status);
         if (ver != BLOB_VERSION || !r.ok || e.id == 0) return false;
         items.push_back(std::move(e));
         return true;
@@ -224,7 +256,8 @@ static void load_sent_from_flash()
         items.erase(items.begin());
     }
     for (size_t i = 0; i < items.size(); ++i) {
-        s_sent[i] = items[i];
+        static_cast<IdfSentEntry&>(s_sent[i]) = items[i];
+        s_sent[i].deleted = false;
         if (items[i].id > s_sent_seq) s_sent_seq = items[i].id;
     }
     s_sent_filled = items.size();
@@ -317,6 +350,7 @@ uint32_t idf_inbox_add(const char* sender, const char* text, const char* ts)
     e.sender = sender ? sender : "";
     e.ts = ts ? ts : "";
     e.text = truncate_body(text);
+    e.status = IDF_INBOX_PENDING;
     e.forwarded = false;
     e.deleted = false;
 
@@ -329,16 +363,18 @@ uint32_t idf_inbox_add(const char* sender, const char* text, const char* ts)
     return id;
 }
 
-void idf_inbox_set_forwarded(uint32_t id, bool forwarded)
+void idf_inbox_set_status(uint32_t id, IdfInboxStatus status)
 {
     if (id == 0) return;
     ensure_init();
     if (!s_mutex || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return;
     for (size_t i = 0; i < s_inbox_filled; ++i) {
         if (s_inbox[i].id == id && !s_inbox[i].deleted) {
-            if (s_inbox[i].forwarded != forwarded) {
-                s_inbox[i].forwarded = forwarded;
-                persist_inbox_entry(s_inbox[i]);  // 更新落盘的转发标记(重启后仍显示"已处理")
+            bool done = inbox_status_done(status);
+            if (s_inbox[i].status != status || s_inbox[i].forwarded != done) {
+                s_inbox[i].status = status;
+                s_inbox[i].forwarded = done;
+                persist_inbox_entry(s_inbox[i]);
             }
             break;
         }
@@ -346,9 +382,14 @@ void idf_inbox_set_forwarded(uint32_t id, bool forwarded)
     xSemaphoreGive(s_mutex);
 }
 
+void idf_inbox_set_forwarded(uint32_t id, bool forwarded)
+{
+    idf_inbox_set_status(id, forwarded ? IDF_INBOX_FORWARDED : IDF_INBOX_FAILED);
+}
+
 void idf_inbox_mark_forwarded(uint32_t id)
 {
-    idf_inbox_set_forwarded(id, true);
+    idf_inbox_set_status(id, IDF_INBOX_FORWARDED);
 }
 
 size_t idf_inbox_count(void)
@@ -379,6 +420,7 @@ bool idf_inbox_get_by_id(uint32_t id, IdfInboxEntry& out)
             out.ts = s_inbox[i].ts;
             out.text = s_inbox[i].text;
             out.forwarded = s_inbox[i].forwarded;
+            out.status = s_inbox[i].status;
             ok = true;
             break;
         }
@@ -408,24 +450,61 @@ bool idf_inbox_delete(uint32_t id)
     return ok;
 }
 
+std::vector<IdfInboxEntry> idf_inbox_list_pending(void)
+{
+    std::vector<IdfInboxEntry> out;
+    ensure_init();
+    if (!s_mutex || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return out;
+    for (size_t i = 0; i < s_inbox_filled; ++i) {
+        if (!s_inbox[i].deleted && s_inbox[i].status == IDF_INBOX_PENDING) {
+            out.push_back(static_cast<const IdfInboxEntry&>(s_inbox[i]));
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    std::sort(out.begin(), out.end(),
+              [](const IdfInboxEntry& a, const IdfInboxEntry& b) { return a.id < b.id; });
+    return out;
+}
+
 void idf_sent_add(const char* target, const char* text, bool ok)
 {
     ensure_init();
     if (!s_mutex || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return;
 
-    IdfSentEntry& e = s_sent[s_sent_head];
-    uint32_t evict_id = (s_sent_filled == SENT_MAX && e.id != 0) ? e.id : 0;
+    SentSlot& e = s_sent[s_sent_head];
+    uint32_t evict_id = (s_sent_filled == SENT_MAX && !e.deleted && e.id != 0) ? e.id : 0;
     e.id = ++s_sent_seq;
     e.sentEpoch = static_cast<uint32_t>(time(nullptr));
     e.target = target ? target : "";
     e.text = truncate_body(text);
     e.ok = ok;
+    e.deleted = false;
 
     s_sent_head = (s_sent_head + 1) % SENT_MAX;
     if (s_sent_filled < SENT_MAX) ++s_sent_filled;
     if (evict_id) erase_sent_entry(evict_id);
     persist_sent_entry(e);
     xSemaphoreGive(s_mutex);
+}
+
+bool idf_sent_delete(uint32_t id)
+{
+    if (id == 0) return false;
+    ensure_init();
+    if (!s_mutex || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return false;
+    bool ok = false;
+    for (size_t i = 0; i < s_sent_filled; ++i) {
+        if (s_sent[i].id == id && !s_sent[i].deleted) {
+            s_sent[i].deleted = true;
+            s_sent[i].target.clear();
+            s_sent[i].text.clear();
+            erase_sent_entry(id);
+            ok = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    return ok;
 }
 
 std::string idf_inbox_json(bool sent_box, int limit)
@@ -449,7 +528,8 @@ std::string idf_inbox_json(bool sent_box, int limit)
         for (size_t k = 0; k < s_sent_filled; ++k) {
             if (limit > 0 && emitted >= static_cast<size_t>(limit)) break;
             size_t idx = (s_sent_head + SENT_MAX - 1 - k) % SENT_MAX;
-            const IdfSentEntry& e = s_sent[idx];
+            const SentSlot& e = s_sent[idx];
+            if (e.deleted) continue;
             if (emitted) out += ",";
             snprintf(buf, sizeof(buf), "{\"id\":%u,\"sent\":%u,",
                      static_cast<unsigned>(e.id), static_cast<unsigned>(e.sentEpoch));
@@ -477,7 +557,9 @@ std::string idf_inbox_json(bool sent_box, int limit)
             json_prop(out, "text", e.text); out += ",";
             out += "\"fwd\":";
             out += e.forwarded ? "true" : "false";
-            out += "}";
+            out += ",\"status\":\"";
+            out += inbox_status_name(e.status);
+            out += "\"}";
             ++emitted;
         }
     }

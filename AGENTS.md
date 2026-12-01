@@ -14,11 +14,12 @@ Local ESP-IDF helper:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\idf.ps1 build
+powershell -ExecutionPolicy Bypass -File tools\idf.ps1 build -Target esp32s3
 powershell -ExecutionPolicy Bypass -File tools\idf.ps1 flash -Port COM5
 powershell -ExecutionPolicy Bypass -File tools\idf.ps1 monitor -Port COM5
 ```
 
-The helper loads ESP-IDF 6.0.2, applies the repository-managed Mbed TLS compatibility patch at `patches/mbedtls/`, uses Ninja parallelism, and writes generated files to `build/idf6` with configuration at `build/sdkconfig.idf6`.
+The helper loads ESP-IDF 6.0.2, applies the repository-managed patches at `patches/mbedtls/` and `patches/esp-idf/`, uses Ninja parallelism, and writes generated files to `build/idf6` (or `build/idf6-esp32s3` for ESP32-S3) with configuration at `build/sdkconfig.idf6` (or `build/sdkconfig.idf6-esp32s3`). Hardware pins are configurable in `main/Kconfig.projbuild` (`sdkconfig.defaults.esp32c3` / `sdkconfig.defaults.esp32s3`).
 
 Required ESP-IDF: **v6.0.2**. The firmware targets Mbed TLS 4 / PSA Crypto and does not maintain ESP-IDF 5.x compatibility. CI uses the fixed `espressif/idf:v6.0.2` image and applies the same patch after checking that its source context applies cleanly.
 

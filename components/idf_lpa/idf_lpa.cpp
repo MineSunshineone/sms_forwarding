@@ -117,18 +117,6 @@ static bool valid_matching_id(const std::string& value, std::string& message)
     return true;
 }
 
-static bool valid_rsp_matching_id(const std::string& value, std::string& message)
-{
-    if (!valid_matching_id(value, message)) return false;
-    for (unsigned char ch : value) {
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-')) {
-            message = "MatchingID 不符合 SGP.22 字符规则";
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool valid_smdp_host(const std::string& value, std::string& message)
 {
     if (value.empty()) {
@@ -222,18 +210,6 @@ public:
     std::vector<uint8_t> value;
 };
 
-static bool equal_ascii_ci(const std::string& left, const char* right)
-{
-    if (!right || left.size() != strlen(right)) return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (tolower(static_cast<unsigned char>(left[i])) !=
-            tolower(static_cast<unsigned char>(right[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static int compare_ascii_ci(const std::string& left, const std::string& right)
 {
     const size_t count = std::min(left.size(), right.size());
@@ -244,6 +220,11 @@ static int compare_ascii_ci(const std::string& left, const std::string& right)
     }
     if (left.size() == right.size()) return 0;
     return left.size() < right.size() ? -1 : 1;
+}
+
+static bool equal_ascii_ci(const std::string& left, const char* right)
+{
+    return right && compare_ascii_ci(left, std::string(right)) == 0;
 }
 
 static void append_json_string(std::string& out, const std::string& value)
@@ -328,6 +309,7 @@ static esp_err_t es9_http_stream_request(esp_http_client_handle_t client,
     while (written < request_body.size()) {
         if (!deadline.apply(client)) return ESP_ERR_TIMEOUT;
         const size_t chunk = std::min<size_t>(1024U, request_body.size() - written);
+        errno = 0;  // 先清零 errno，防止上次异步 I/O 残留 EAGAIN 把硬断连误判为可重试
         const int result = esp_http_client_write(
             client, request_body.data() + written, static_cast<int>(chunk));
         if (result <= 0) {
@@ -345,6 +327,7 @@ static esp_err_t es9_http_stream_request(esp_http_client_handle_t client,
 
     while (true) {
         if (!deadline.apply(client)) return ESP_ERR_TIMEOUT;
+        errno = 0;
         const int64_t content_length = esp_http_client_fetch_headers(client);
         if (content_length >= 0) break;
         if (content_length != -ESP_ERR_HTTP_EAGAIN && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -358,6 +341,7 @@ static esp_err_t es9_http_stream_request(esp_http_client_handle_t client,
     while (!esp_http_client_is_complete_data_received(client)) {
         if (stream_error && *stream_error != ESP_OK) return *stream_error;
         if (!deadline.apply(client)) return ESP_ERR_TIMEOUT;
+        errno = 0;
         const int result = esp_http_client_read(client, read_buffer.data(), read_buffer.size());
         if (stream_error && *stream_error != ESP_OK) return *stream_error;
         if (result == -ESP_ERR_HTTP_EAGAIN ||
@@ -592,6 +576,31 @@ static bool json_decode_string(const std::string& json,
                 case 'n': out.push_back('\n'); break;
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (i + 4U >= json.size()) return false;
+                    uint32_t cp = 0;
+                    for (size_t k = 1U; k <= 4U; ++k) {
+                        unsigned char h = static_cast<unsigned char>(json[i + k]);
+                        uint32_t v = 0;
+                        if (h >= '0' && h <= '9') v = h - '0';
+                        else if (h >= 'a' && h <= 'f') v = h - 'a' + 10U;
+                        else if (h >= 'A' && h <= 'F') v = h - 'A' + 10U;
+                        else return false;
+                        cp = (cp << 4U) | v;
+                    }
+                    i += 4U;
+                    if (cp < 0x80U) {
+                        out.push_back(static_cast<char>(cp));
+                    } else if (cp < 0x800U) {
+                        out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+                        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+                        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                    }
+                    break;
+                }
                 default: return false;
             }
         } else {
@@ -610,27 +619,35 @@ static bool json_get_string(const std::string& json,
 {
     out.clear();
     if (!key) return false;
-    std::string needle = "\"";
-    needle += key;
-    needle += "\"";
     size_t pos = 0;
     size_t count = 0;
+    std::string token;
     SensitiveText candidate;
-    while ((pos = json.find(needle, pos)) != std::string::npos) {
-        size_t cursor = pos + needle.size();
-        while (cursor < json.size() && isspace(static_cast<unsigned char>(json[cursor]))) ++cursor;
-        if (cursor >= json.size() || json[cursor] != ':') {
-            pos += needle.size();
+    while (pos < json.size()) {
+        if (json[pos] != '"') {
+            ++pos;
             continue;
         }
-        ++cursor;
+        size_t str_end = 0;
+        if (!json_decode_string(json, pos, token, str_end)) return false;
+        size_t cursor = str_end;
         while (cursor < json.size() && isspace(static_cast<unsigned char>(json[cursor]))) ++cursor;
-        size_t end = 0;
-        if (!json_decode_string(json, cursor, candidate.text, end)) return false;
-        ++count;
-        if (count > 1U) return false;
-        out = candidate.text;
-        pos = end;
+        if (cursor < json.size() && json[cursor] == ':') {
+            ++cursor;
+            while (cursor < json.size() && isspace(static_cast<unsigned char>(json[cursor]))) ++cursor;
+            if (token == key) {
+                size_t val_end = 0;
+                if (!json_decode_string(json, cursor, candidate.text, val_end)) return false;
+                ++count;
+                if (count > 1U) return false;
+                out = candidate.text;
+                pos = val_end;
+                continue;
+            }
+            pos = cursor;
+            continue;
+        }
+        pos = str_end;
     }
     return required ? count == 1U : count <= 1U;
 }
@@ -1105,15 +1122,11 @@ bool idf_lpa_parse_activation_code(const std::string& input,
     const size_t core_offset = has_lpa_prefix ? kActivationPrefixLength : 0U;
     SensitiveText core;
     core.assign(normalized.text, core_offset, normalized.text.size() - core_offset);
-    if (core.text.empty()) {
-        message = "Activation Code 内容为空";
-        return false;
-    }
     if (core.text.size() > kMaxActivationCodeLength) {
         message = "Activation Code 超过 512 字符";
         return false;
     }
-    if (core.text.find('\0') != std::string::npos || !is_printable_ascii(core.text)) {
+    if (!is_printable_ascii(core.text)) {
         message = "Activation Code 包含非法字符";
         return false;
     }
@@ -1128,17 +1141,14 @@ bool idf_lpa_parse_activation_code(const std::string& input,
         message = "只接受 Activation Code format version 1，且必须包含主机和 MatchingID 字段";
         return false;
     }
-    if (fields.values.size() > kMaxActivationFields) {
-        message = "Activation Code 扩展字段过多";
-        return false;
-    }
     if (!valid_smdp_host(fields.values[1], message)) return false;
     if (!valid_matching_id(fields.values[2], message)) return false;
     for (size_t i = kMaxCoreFields; i < fields.values.size(); ++i) {
-        if (fields.values[i].empty() ||
-            fields.values[i].size() > kMaxOptionalFieldLength ||
+        // SGP.22 允许省略可选字段(例如 LPA:1$host$matchingId$$1 表示省略 OID 且需要 Confirmation Code)
+        if (fields.values[i].empty()) continue;
+        if (fields.values[i].size() > kMaxOptionalFieldLength ||
             !is_printable_ascii(fields.values[i])) {
-            message = "Activation Code 可选字段为空、过长或包含非法字符";
+            message = "Activation Code 可选字段过长或包含非法字符";
             return false;
         }
     }
@@ -1161,6 +1171,12 @@ std::string idf_lpa_mask_matching_id(const std::string& matching_id)
     return masked;
 }
 
+namespace {
+struct LpaAuthenticationResult {
+    bool confirmationCodeRequired = false;
+};
+}  // namespace
+
 static esp_err_t run_authentication_session(const LpaActivationCode& activation_code,
                                              bool allow_missing_protocol,
                                              LpaAuthenticationResult& result,
@@ -1175,7 +1191,7 @@ static esp_err_t run_authentication_session(const LpaActivationCode& activation_
     host.text = activation_code.smdpHost;
     matching_id.text = activation_code.matchingId;
     if (!valid_smdp_host(host.text, safe_message) ||
-        !valid_rsp_matching_id(matching_id.text, safe_message)) {
+        !valid_matching_id(matching_id.text, safe_message)) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1367,10 +1383,7 @@ static esp_err_t run_authentication_session(const LpaActivationCode& activation_
         safe_message = "ES9+ AuthenticateClient profileMetadata 为空";
         return ESP_ERR_INVALID_RESPONSE;
     }
-    if (!validate_encoded_object(smdp_signed2.value, TAG_CERTIFICATE,
-                                 sizeof(TAG_CERTIFICATE), kMaxEs9Object,
-                                 "ES9+ smdpSigned2 ", safe_message) ||
-        !validate_encoded_object(smdp_signature2.value, TAG_SERVER_SIGNATURE,
+    if (!validate_encoded_object(smdp_signature2.value, TAG_SERVER_SIGNATURE,
                                  sizeof(TAG_SERVER_SIGNATURE), 1024U,
                                  "ES9+ smdpSignature2 ", safe_message) ||
         !validate_encoded_object(smdp_certificate.value, TAG_CERTIFICATE,
@@ -1382,7 +1395,9 @@ static esp_err_t run_authentication_session(const LpaActivationCode& activation_
     SensitiveTlv signed2_holder;
     idf_esim_internal::Tlv& signed2 = signed2_holder.value;
     std::string signed2_message;
-    if (!idf_esim_internal::parse_tlv(smdp_signed2.value, signed2, signed2_message)) {
+    if (smdp_signed2.value.empty() || smdp_signed2.value.size() > kMaxEs9Object ||
+        !idf_esim_internal::parse_tlv(smdp_signed2.value, signed2, signed2_message) ||
+        !idf_esim_internal::tag_is(signed2, TAG_CERTIFICATE)) {
         safe_message = "ES9+ smdpSigned2 DER 对象无效";
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -1406,14 +1421,6 @@ static esp_err_t run_authentication_session(const LpaActivationCode& activation_
         ? "ES9+ 认证完成，服务器要求 Confirmation Code"
         : "ES9+ 认证完成，尚未写入 Profile";
     return ESP_OK;
-}
-
-esp_err_t idf_lpa_run_authentication(const LpaActivationCode& activation_code,
-                                     LpaAuthenticationResult& result,
-                                     std::string& safe_message)
-{
-    LpaAuthSession session;
-    return run_authentication_session(activation_code, false, result, session, safe_message);
 }
 
 namespace {
@@ -1496,7 +1503,8 @@ public:
         }
         esp_err_t err = flush(true, message);
         if (err == ESP_OK) response = std::move(last_response_);
-        reset_segment_state();
+        // segment 结束后立即关闭逻辑通道并释放 s_at_mutex，避免 HTTPS 等待及后续通知阶段长期锁死 AT 通道
+        close();
         return err;
     }
 
@@ -1625,8 +1633,7 @@ public:
     const std::vector<uint8_t>& raw() const { return raw_; }
     bool tag_is(uint8_t first, uint8_t second = 0) const
     {
-        return raw_.size() >= 2U && raw_[0] == first && raw_[1] == second &&
-               ((first == 0xBFU) ? raw_.size() >= 2U : raw_.size() >= 1U);
+        return tag_bytes_ == 2U && raw_.size() >= 2U && raw_[0] == first && raw_[1] == second;
     }
     bool one_byte_tag(uint8_t tag) const
     {
@@ -1688,6 +1695,7 @@ private:
     bool expect_tag(bool two_byte, uint8_t first, uint8_t second = 0) const;
     static const char* state_name(State state);
     void record_failure();
+    esp_err_t fail_with_err(esp_err_t err);
     esp_err_t fail_preserving_message(std::string& message, const char* fallback);
     esp_err_t fail(const char* text, std::string& message);
 
@@ -1744,6 +1752,14 @@ void BppStreamParser::record_failure()
     failure_header_ = header_.raw();
 }
 
+esp_err_t BppStreamParser::fail_with_err(esp_err_t err)
+{
+    record_failure();
+    state_ = State::failed;
+    writer_.close();
+    return err;
+}
+
 esp_err_t BppStreamParser::fail_preserving_message(std::string& message, const char* fallback)
 {
     record_failure();
@@ -1776,7 +1792,7 @@ esp_err_t BppStreamParser::emit(const uint8_t* data, size_t length, std::string&
         return fail("BPP DER 容器长度不匹配", message);
     }
     esp_err_t err = writer_.write(data, length, message);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) return fail_with_err(err);
     outer_remaining_ -= length;
     if (sequence_active_) sequence_remaining_ -= length;
     if (decoded_bytes_ > kMaxBppDecodedBytes - length) {
@@ -1790,7 +1806,7 @@ esp_err_t BppStreamParser::finish_segment(std::string& message)
 {
     std::vector<uint8_t> response;
     esp_err_t err = writer_.finish(response, message);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) return fail_with_err(err);
     if (!response.empty()) {
         if (!installation_result_.value.empty()) {
             return fail("BPP 返回了多个 ProfileInstallationResult", message);
@@ -1806,15 +1822,26 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
 {
     const std::vector<uint8_t> raw = header_.raw();
     const size_t length = header_.length();
-    const bool large_sequence_header = state_ == State::metadata_sequence_header ||
-                                       state_ == State::profile_sequence_header;
-    if (raw.empty() ||
-        (state_ == State::outer_header && length > kMaxBppDecodedBytes) ||
-        (state_ != State::outer_header && !large_sequence_header &&
-         length > kMaxBppSegmentBytes) ||
-        (large_sequence_header && length > kMaxBppDecodedBytes)) {
+    if (raw.empty() || length > kMaxBppDecodedBytes) {
         return fail("BPP DER header 大小无效", message);
     }
+
+    auto begin_profile_sequence = [&]() -> esp_err_t {
+        if (!expect_tag(false, 0xA3) || length == 0) {
+            return fail("BPP sequenceOf86 tag 无效", message);
+        }
+        esp_err_t err = writer_.begin(message);
+        if (err != ESP_OK) return fail_with_err(err);
+        err = emit(raw.data(), raw.size(), message);
+        if (err != ESP_OK) return err;
+        sequence_remaining_ = length;
+        sequence_active_ = true;
+        child_count_ = 0;
+        err = finish_segment(message);
+        if (err != ESP_OK) return err;
+        state_ = State::profile_child;
+        return ESP_OK;
+    };
 
     switch (state_) {
         case State::outer_header: {
@@ -1823,9 +1850,9 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
             }
             outer_remaining_ = length;
             esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             err = writer_.write(raw.data(), raw.size(), message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             decoded_bytes_ += raw.size();
             state_ = State::outer_child;
             return ESP_OK;
@@ -1846,7 +1873,7 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
                 return fail("BPP firstSequenceOf87 tag 无效", message);
             }
             esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             err = emit(raw.data(), raw.size(), message);
             if (err != ESP_OK) return err;
             sequence_remaining_ = length;
@@ -1871,7 +1898,7 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
                 return fail("BPP sequenceOf88 tag 无效", message);
             }
             esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             err = emit(raw.data(), raw.size(), message);
             if (err != ESP_OK) return err;
             sequence_remaining_ = length;
@@ -1887,7 +1914,7 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
                 return fail("BPP 88 TLV 无效", message);
             }
             esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             err = emit(raw.data(), raw.size(), message);
             if (err != ESP_OK) return err;
             value_remaining_ = length;
@@ -1899,7 +1926,7 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
             if (expect_tag(false, 0xA2)) {
                 if (length == 0) return fail("BPP secondSequenceOf87 为空", message);
                 esp_err_t err = writer_.begin(message);
-                if (err != ESP_OK) return err;
+                if (err != ESP_OK) return fail_with_err(err);
                 err = emit(raw.data(), raw.size(), message);
                 if (err != ESP_OK) return err;
                 sequence_remaining_ = length;
@@ -1908,20 +1935,7 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
                 state_ = State::second_sequence_child;
                 return ESP_OK;
             }
-            if (!expect_tag(false, 0xA3) || length == 0) {
-                return fail("BPP sequenceOf86 tag 无效", message);
-            }
-            esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
-            err = emit(raw.data(), raw.size(), message);
-            if (err != ESP_OK) return err;
-            sequence_remaining_ = length;
-            sequence_active_ = true;
-            child_count_ = 0;
-            err = finish_segment(message);
-            if (err != ESP_OK) return err;
-            state_ = State::profile_child;
-            return ESP_OK;
+            return begin_profile_sequence();
         }
         case State::second_sequence_child: {
             if (!expect_tag(false, 0x87) || length == 0) {
@@ -1934,28 +1948,14 @@ esp_err_t BppStreamParser::handle_header(std::string& message)
             state_ = State::value;
             return ESP_OK;
         }
-        case State::profile_sequence_header: {
-            if (!expect_tag(false, 0xA3) || length == 0) {
-                return fail("BPP sequenceOf86 tag 无效", message);
-            }
-            esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
-            err = emit(raw.data(), raw.size(), message);
-            if (err != ESP_OK) return err;
-            sequence_remaining_ = length;
-            sequence_active_ = true;
-            child_count_ = 0;
-            err = finish_segment(message);
-            if (err != ESP_OK) return err;
-            state_ = State::profile_child;
-            return ESP_OK;
-        }
+        case State::profile_sequence_header:
+            return begin_profile_sequence();
         case State::profile_child: {
             if (!expect_tag(false, 0x86) || length == 0) {
                 return fail("BPP 86 TLV 无效", message);
             }
             esp_err_t err = writer_.begin(message);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) return fail_with_err(err);
             err = emit(raw.data(), raw.size(), message);
             if (err != ESP_OK) return err;
             value_remaining_ = length;
@@ -1986,7 +1986,12 @@ esp_err_t BppStreamParser::consume_value_byte(uint8_t byte, std::string& message
             state_ = State::first_sequence_header;
             break;
         case ValueKind::first_sequence_child:
-            if (sequence_remaining_ != 0) return fail("BPP firstSequenceOf87 长度错误", message);
+            ++child_count_;
+            // SGP.22 firstSequenceOf87 为 SEQUENCE OF [7]，允许包含多个 87 TLV 元素
+            if (sequence_remaining_ > 0) {
+                state_ = State::first_sequence_child;
+                break;
+            }
             sequence_active_ = false;
             err = finish_segment(message);
             if (err != ESP_OK) return err;
@@ -1999,7 +2004,12 @@ esp_err_t BppStreamParser::consume_value_byte(uint8_t byte, std::string& message
             state_ = State::metadata_child;
             break;
         case ValueKind::second_sequence_child:
-            if (sequence_remaining_ != 0) return fail("BPP secondSequenceOf87 长度错误", message);
+            ++child_count_;
+            // SGP.22 secondSequenceOf87 为 SEQUENCE OF [7]，允许包含多个 87 TLV 元素
+            if (sequence_remaining_ > 0) {
+                state_ = State::second_sequence_child;
+                break;
+            }
             sequence_active_ = false;
             err = finish_segment(message);
             if (err != ESP_OK) return err;
@@ -2037,7 +2047,6 @@ esp_err_t BppStreamParser::feed(const uint8_t* data, size_t length, std::string&
             state_ = State::done;
             return fail("BPP 在输入结束前出现尾随数据", message);
         }
-        if (state_ == State::done) return fail("BPP 存在尾随数据", message);
         if (state_ == State::value) {
             esp_err_t err = consume_value_byte(data[i], message);
             if (err != ESP_OK) return err;
@@ -2071,6 +2080,7 @@ esp_err_t BppStreamParser::finish(std::string& message)
     if (state_ != State::done || !header_.raw().empty() || outer_remaining_ != 0) {
         return fail("BPP JSON/Base64 结束时 DER 对象不完整", message);
     }
+    writer_.close();
     return ESP_OK;
 }
 
@@ -2107,10 +2117,11 @@ public:
                 static_cast<uint8_t>((quartet_[2] << 6U) | quartet_[3]),
             };
             const size_t output = padding_count_ == 2 ? 1U : (padding_count_ == 1 ? 2U : 3U);
-            if (padding_count_ == 2 && quartet_[2] != 0) {
+            // 校验被截断的末位填充比特必须为 0（RFC 4648 规范编码）
+            if (padding_count_ == 2 && (quartet_[1] & 0x0FU) != 0) {
                 return fail("BPP Base64 非规范 padding", message);
             }
-            if (padding_count_ != 0 && quartet_[3] != 0) {
+            if (padding_count_ == 1 && (quartet_[2] & 0x03U) != 0) {
                 return fail("BPP Base64 非规范 padding", message);
             }
             esp_err_t err = parser_.feed(bytes, output, message);
@@ -2219,12 +2230,32 @@ private:
             if (escape_) {
                 escape_ = false;
                 if (role_ == StringRole::value && current_key_ == "boundProfilePackage") {
-                    return fail("ES9+ BPP Base64 不允许 JSON escape");
+                    // RFC 8259 允许 JSON 将 Base64 中的 '/' 转义为 "\/"
+                    if (ch != '/') return fail("ES9+ BPP Base64 包含不支持的 JSON 转义");
+                    const size_t decoded_before = parser_.input_bytes();
+                    esp_err_t err = decoder_.feed('/', message_);
+                    if (err != ESP_OK) {
+                        failure_stage_ = parser_.input_bytes() != decoded_before ? "der" : "base64";
+                        return err;
+                    }
+                    return ESP_OK;
                 }
                 if (role_ == StringRole::value &&
                     (current_key_ == "status" || current_key_ == "transactionId" ||
                      current_key_ == "subjectCode" || current_key_ == "reasonCode")) {
-                    if (!append_small(static_cast<char>(ch))) return fail("ES9+ BPP 字段过长");
+                    char decoded = 0;
+                    switch (ch) {
+                        case '"': decoded = '"'; break;
+                        case '\\': decoded = '\\'; break;
+                        case '/': decoded = '/'; break;
+                        case 'b': decoded = '\b'; break;
+                        case 'f': decoded = '\f'; break;
+                        case 'n': decoded = '\n'; break;
+                        case 'r': decoded = '\r'; break;
+                        case 't': decoded = '\t'; break;
+                        default: return fail("ES9+ BPP 字段包含不支持的 JSON 转义");
+                    }
+                    if (!append_small(decoded)) return fail("ES9+ BPP 字段过长");
                 }
                 return ESP_OK;
             }
@@ -2276,6 +2307,10 @@ private:
                 return ESP_OK;
             }
             current_key_.clear();
+            if (ch == '{' || ch == '[') {
+                if (container_is_array_.size() >= 16U) return fail("ES9+ JSON 嵌套过深");
+                container_is_array_.push_back(ch == '[');
+            }
             return ESP_OK;
         }
         if (!pending_token_.empty()) {
@@ -2288,9 +2323,20 @@ private:
             }
             pending_token_.clear();
         }
+        if (ch == '{' || ch == '[') {
+            if (container_is_array_.size() >= 16U) return fail("ES9+ JSON 嵌套过深");
+            container_is_array_.push_back(ch == '[');
+            return ESP_OK;
+        }
+        if (ch == '}' || ch == ']') {
+            if (!container_is_array_.empty()) container_is_array_.pop_back();
+            return ESP_OK;
+        }
         if (ch == '"') {
             in_string_ = true;
-            role_ = StringRole::token;
+            // 数组内的字符串元素直接忽略，避免误当作 JSON key 触发 128 字节上限
+            const bool in_array = !container_is_array_.empty() && container_is_array_.back();
+            role_ = in_array ? StringRole::none : StringRole::token;
             escape_ = false;
             token_.clear();
         }
@@ -2322,6 +2368,7 @@ private:
             transaction_id_.text = value_;
             transaction_seen_ = true;
         } else if (current_key_ == "boundProfilePackage") {
+            if (bpp_seen_) return fail("ES9+ boundProfilePackage 重复");
             esp_err_t err = decoder_.finish(message_);
             if (err != ESP_OK) {
                 failure_stage_ = "base64";
@@ -2337,6 +2384,7 @@ private:
     BppStreamParser& parser_;
     BppBase64Decoder decoder_;
     std::string& message_;
+    std::vector<bool> container_is_array_;
     std::string token_;
     std::string pending_token_;
     std::string current_key_;
@@ -2771,12 +2819,14 @@ static bool parse_notification_metadata(const idf_esim_internal::Tlv& metadata,
         return false;
     }
 
-    // NotificationEvent 在 v2.x 中只有 install/enable/disable/delete 四个单比特值。
-    const uint16_t operation_value = static_cast<uint16_t>(operation->value[0]) << 8U |
-                                     operation->value[1];
-    if ((operation_value != 0x0780U && operation_value != 0x0640U &&
-         operation_value != 0x0520U && operation_value != 0x0410U) ||
-        (require_install && operation_value != 0x0780U)) {
+    // NotificationEvent 为 ASN.1 BIT STRING：bit0=install(0x80)、bit1=enable(0x40)、
+    // bit2=disable(0x20)、bit3=delete(0x10)。兼容按最短未用位数(7/6/5/4)或定长(4/0)编码的卡片。
+    const uint8_t unused = operation->value[0];
+    const uint8_t bits = operation->value[1];
+    const bool unused_ok = unused <= 7U &&
+                           (unused == 0U || (bits & static_cast<uint8_t>((1U << unused) - 1U)) == 0U);
+    const bool single_known_event = (bits == 0x80U || bits == 0x40U || bits == 0x20U || bits == 0x10U);
+    if (!unused_ok || !single_known_event || (require_install && bits != 0x80U)) {
         message = "NotificationMetadata operation 无效";
         return false;
     }
@@ -2870,15 +2920,13 @@ static bool parse_profile_installation_result(const std::vector<uint8_t>& pir,
     result.installationSucceeded = final_choice != nullptr;
     if (!final_choice) return true;
 
-    const idf_esim_internal::Tlv* aid = final_choice
-        ? unique_child(*final_choice, TAG_AID, sizeof(TAG_AID), duplicate_aid)
-        : nullptr;
+    const idf_esim_internal::Tlv* aid =
+        unique_child(*final_choice, TAG_AID, sizeof(TAG_AID), duplicate_aid);
     static constexpr uint8_t TAG_SIMA_RESPONSE[] = {0x04};
     bool duplicate_sima_response = false;
-    const idf_esim_internal::Tlv* sima_response = final_choice
-        ? unique_child(*final_choice, TAG_SIMA_RESPONSE, sizeof(TAG_SIMA_RESPONSE),
-                       duplicate_sima_response)
-        : nullptr;
+    const idf_esim_internal::Tlv* sima_response =
+        unique_child(*final_choice, TAG_SIMA_RESPONSE, sizeof(TAG_SIMA_RESPONSE),
+                     duplicate_sima_response);
     if (duplicate_aid || duplicate_sima_response || !aid || !sima_response ||
         aid->value.size() < 5U || aid->value.size() > 16U) {
         message = "ProfileInstallationResult 报告安装失败";
@@ -3233,10 +3281,6 @@ esp_err_t idf_lpa_run_profile_download(const LpaActivationCode& activation_code,
         safe_message = "ProfileInstallationResult transactionId 不匹配";
         return failed(ESP_ERR_INVALID_RESPONSE);
     }
-    if (compare_ascii_ci(pir_info.notificationAddress.text, activation_code.smdpHost) != 0) {
-        safe_message = "ProfileInstallationResult notification 地址无效";
-        return failed(ESP_ERR_INVALID_RESPONSE);
-    }
     if (!pir_info.installationSucceeded) {
         safe_message = "ProfileInstallationResult 报告安装失败";
         return failed(ESP_ERR_INVALID_RESPONSE);
@@ -3254,7 +3298,11 @@ esp_err_t idf_lpa_run_profile_download(const LpaActivationCode& activation_code,
     append_json_field(notification_request.text, "pendingNotification", pir_b64.text, first);
     notification_request.text.push_back('}');
     clear_string(pir_b64.text);
-    err = es9_post_notification(activation_code.smdpHost,
+    // 按 SGP.22 向 ProfileInstallationResult 中声明的 notificationAddress 上报，支持下载节点与通知节点分域部署
+    const std::string& notify_host = pir_info.notificationAddress.text.empty()
+                                         ? activation_code.smdpHost
+                                         : pir_info.notificationAddress.text;
+    err = es9_post_notification(notify_host,
                                 observer.allow_missing_admin_protocol,
                                 notification_request.text, safe_message);
     clear_string(notification_request.text);

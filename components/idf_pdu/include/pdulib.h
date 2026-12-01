@@ -77,6 +77,20 @@
 enum eDCS { ALPHABET_7BIT, ALPHABET_8BIT, ALPHABET_16BIT };
 enum eAddressType {INTERNATIONAL_NUMERIC,NATIONAL_NUMERIC,ALPHABETIC};
 enum eLengthType {OCTETS,NIBBLES};  // SCA is in octets, sender/recipient nibbles
+enum eDecodeStatus {
+  DECODE_OK = 0,
+  DECODE_NON_TEXT,   // 合法的非文本/控制 PDU（非 SMS-DELIVER、8-bit 二进制、SIM OTA 等）
+  DECODE_MALFORMED,  // 非法十六进制、截断、越界或格式损坏
+};
+
+struct PduMeta {
+  int mti = -1;       // TP-MTI (0=SMS-DELIVER, 1=SMS-SUBMIT, 2=SMS-STATUS-REPORT)
+  int pid = -1;       // TP-PID
+  int dcs = -1;       // TP-DCS
+  int udhl = -1;      // UDH 字节长度(不含长度字节本身)，-1 表示无 UDH
+  int msgClass = -1;  // 0..3，-1 表示无消息类别
+  const char *skipReason = nullptr;
+};
 /**
  * @brief PDU class, provides methods to decode a PDU message or encode a new one
  * @param Optional Size of encode / decode work area
@@ -128,6 +142,15 @@ public:
    * @return false If the decoding did not succeed.
    */
   bool decodePDU(const char *pdu);
+
+  /**
+   * @brief 解码 PDU 并区分成功、非文本控制短信与格式损坏
+   *
+   * @param pdu 十六进制 PDU 字符串
+   * @param meta 可选输出脱敏的 PDU 头诊断信息
+   * @return eDecodeStatus 解码状态
+   */
+  eDecodeStatus decodePDUEx(const char *pdu, PduMeta *meta = nullptr);
 
   /**
    * @brief Get the senders phone number from a decoded PDU
@@ -222,12 +245,11 @@ private:
   void BCDtoString(char *number, const char *pdu,int length);
 
   int utf8_to_packed7bit(const char *utf8, char *pdu, int *septets, int UDHsize, int availableSpace);
-  // firstchar: 从 UDH 尾随字节取出的首个 septet(0..127)，-1 表示没有。
-  // 不能用 0 当"没有"哨兵：GSM7 编码 0 是合法字符 '@'
-  int pduGsm7_to_unicode(const char *pdu, int pdulength, char *ascii, int firstchar);
+  // 从 packed GSM-7 字节流解包 totalSeptets 个 septet，跳过前 skipSeptets 个(用于任意长度 UDH 对齐)
+  int pduGsm7_to_unicode(const char *pdu, int totalSeptets, int skipSeptets, char *ascii, int maxOutLen);
 
   int convert_utf8_to_gsm7bit(const char *ascii, char *a7bit, int udhsize, int availableSpace);
-  int convert_7bit_to_unicode(unsigned char *a7bit, int length, char *ascii);
+  int convert_7bit_to_unicode(unsigned char *a7bit, int length, char *ascii, int maxOutLen);
 
   unsigned char gethex(const char *pc);
   void putHex(unsigned char b, char *target);

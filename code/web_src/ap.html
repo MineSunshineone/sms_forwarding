@@ -134,7 +134,7 @@ function done(ip,host){
 if(poll){clearInterval(poll);poll=null}
 var b=$('saveBtn');b.disabled=true;b.textContent='已连接';
 var addresses='http://'+ip+' 或 http://'+(host||savedMdnsHost)+'.local';
-var n=15;
+var n=20;
 show('ok','已连接，请通过 '+addresses+' 进入控制台。\n配网热点将在 '+n+' 秒后自动关闭。');
 if(timer)clearInterval(timer);
 timer=setInterval(function(){n--;var m=$('msg');if(!m)return;if(n>0){m.textContent='已连接，请通过 '+addresses+' 进入控制台。\n配网热点将在 '+n+' 秒后自动关闭。'}else{m.textContent='配网热点已关闭。请连接你的 WiFi，访问 '+addresses+' 进入控制台。';clearInterval(timer)}},1000);

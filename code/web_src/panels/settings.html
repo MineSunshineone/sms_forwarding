@@ -80,7 +80,7 @@
           <div class="card-header">设备维护</div>
           <div class="card-body">
             <div class="btn-row"><button class="btn btn-secondary" onclick="sysReboot()">重启设备</button><button class="btn btn-danger" onclick="sysFactory()">恢复出厂</button></div>
-            <p class="form-hint">恢复出厂将清空所有配置并重启（WiFi 凭据为固件内置，不受影响）</p>
+            <p class="form-hint">恢复出厂将清空包括 WiFi 凭据在内的全部已保存配置并重启（重启后将开启配网热点，除非固件内置了默认 WiFi）</p>
             <div class="result-box" id="sysResult" role="status" aria-live="polite"></div>
             <div class="settings-tool-group">
               <span class="form-label">4G 模组</span>
@@ -114,5 +114,3 @@
         </div>
       </div>
     </div>
-
-    <!-- ===== 转发设置（通道 + 规则 + 过滤） ===== -->

@@ -662,23 +662,47 @@ static void handle_decoded_pdu(const DecodedSms& sms)
     process_sms_content(sender, text, ts, sms.receivedUs, sms.receivedEpoch);
 }
 
-static bool decode_pdu_line(const std::string& line, int64_t received_us = 0)
+enum class PduHandleResult {
+    Ok,
+    NonText,    // 合法的非文本控制/二进制 PDU（应确认/删除，避免重发风暴或占满 SIM）
+    NotHex,     // 非十六进制行（例如夹杂在直推窗口中的普通 URC/响应）
+    Busy,       // PDU 解码器暂时被发短信占用
+    Malformed,  // 截断或损坏的 PDU
+};
+
+static PduHandleResult decode_pdu_line(const std::string& line, int64_t received_us = 0)
 {
-    if (!is_hex_string(line)) return false;
-    if (!s_pdu_mutex) return false;
-    // 解码器忙(网页发短信正在编码)时重试而不是放弃：返回 false 会被调用方
+    if (!is_hex_string(line)) return PduHandleResult::NotHex;
+    if (!s_pdu_mutex) return PduHandleResult::Busy;
+    // 解码器忙(网页发短信正在编码)时重试而不是放弃：返回失败会被调用方
     // 当成"PDU 损坏"——直推短信直接丢失，存储短信还会被误删
     bool locked = false;
     for (int attempt = 0; attempt < 3 && !locked; ++attempt) {
         locked = xSemaphoreTake(s_pdu_mutex, pdMS_TO_TICKS(2000)) == pdTRUE;
         if (!locked) idf_log_line("PDU 解码器忙，等待重试...");
     }
-    if (!locked) return false;
+    if (!locked) return PduHandleResult::Busy;
     DecodedSms decoded;
-    if (!s_pdu.decodePDU(line.c_str())) {
+    PduMeta meta;
+    eDecodeStatus status = s_pdu.decodePDUEx(line.c_str(), &meta);
+    if (status == DECODE_NON_TEXT) {
         xSemaphoreGive(s_pdu_mutex);
-        idf_logf("PDU 解析失败(hex=%u)", static_cast<unsigned>(line.size()));
-        return false;
+        idf_logf("跳过非文本短信(%s, hex=%u, mti=%d, dcs=0x%02X, pid=0x%02X)",
+                 meta.skipReason ? meta.skipReason : "控制消息",
+                 static_cast<unsigned>(line.size()),
+                 meta.mti,
+                 meta.dcs >= 0 ? meta.dcs : 0,
+                 meta.pid >= 0 ? meta.pid : 0);
+        return PduHandleResult::NonText;
+    }
+    if (status != DECODE_OK) {
+        xSemaphoreGive(s_pdu_mutex);
+        idf_logf("PDU 解析失败(hex=%u, mti=%d, dcs=0x%02X, udhl=%d)",
+                 static_cast<unsigned>(line.size()),
+                 meta.mti,
+                 meta.dcs >= 0 ? meta.dcs : 0,
+                 meta.udhl);
+        return PduHandleResult::Malformed;
     }
     decoded.sender = s_pdu.getSender();
     decoded.text = s_pdu.getText();
@@ -694,7 +718,7 @@ static bool decode_pdu_line(const std::string& line, int64_t received_us = 0)
     xSemaphoreGive(s_pdu_mutex);
     // PDU 解码器是全局复用对象；业务处理放到锁外，避免入库/转发时阻塞网页发短信编码。
     handle_decoded_pdu(decoded);
-    return true;
+    return PduHandleResult::Ok;
 }
 
 // 是否有等待补齐的长短信槽位(仅 sms_task 内访问，无需加锁)
@@ -842,10 +866,11 @@ static void process_urc_line(const std::string& raw)
             enqueue_index(parse_cmti_index(line), s_urc_received_us);
             return;
         }
-        if (decode_pdu_line(line, s_wait_pdu_received_us)) {
+        PduHandleResult res = decode_pdu_line(line, s_wait_pdu_received_us);
+        if (res == PduHandleResult::Ok || res == PduHandleResult::NonText) {
             s_wait_pdu = false;
-            // ML307R 的 +CNMI 文档要求直推短信通过 +CNMA 确认，确认后模组才会可靠地
-            // 继续上报同一条长短信的后续分段。存储读取(CMGR/CMGL)不走此分支。
+            // ML307R 的 +CNMI 文档要求直推短信通过 +CNMA 确认：文本短信确认后才能可靠接收
+            // 后续长短信分段；非文本控制/SIM OTA 短信同样必须确认，否则 SMSC 会反复重推。
             std::string ack_resp;
             if (idf_modem_send_at("AT+CNMA=0", 1500, ack_resp) == ESP_OK) {
                 s_cnma_error_logged = false;
@@ -853,6 +878,11 @@ static void process_urc_line(const std::string& raw)
                 s_cnma_error_logged = true;
                 idf_log_line("直推短信确认失败，后续分段可能由 SIM 存储轮询补收");
             }
+            return;
+        }
+        if (res == PduHandleResult::Malformed || res == PduHandleResult::Busy) {
+            s_wait_pdu = false;
+            s_backfill_pending = true;  // 截断或解码忙时走一次存储补收兜底
             return;
         }
         if (line != "OK" && line != "ERROR") {
@@ -935,9 +965,10 @@ static void fetch_stored_sms_by_index(int idx, int64_t received_us)
     bool has_header = resp.find("+CMGR:") != std::string::npos;
     std::string pdu_line;
     bool has_pdu_line = extract_first_stored_pdu(resp, "+CMGR:", pdu_line);
-    bool decoded = has_pdu_line && decode_pdu_line(pdu_line, received_us);
+    PduHandleResult res = has_pdu_line ? decode_pdu_line(pdu_line, received_us) : PduHandleResult::NotHex;
+    bool should_delete = (res == PduHandleResult::Ok || res == PduHandleResult::NonText);
     if (has_header) {
-        if (decoded) {
+        if (should_delete) {
             snprintf(cmd, sizeof(cmd), "AT+CMGD=%d", idx);
             std::string ignored;
             idf_modem_send_at(cmd, 2000, ignored);
@@ -1010,9 +1041,10 @@ static void backfill_stored_sms(bool announce)
             }
         }
 
-        bool decoded = has_pdu_line && decode_pdu_line(pdu_line);
-        if (decoded) ++processed;
-        if (idx >= 0 && decoded) {
+        PduHandleResult res = has_pdu_line ? decode_pdu_line(pdu_line) : PduHandleResult::NotHex;
+        if (res == PduHandleResult::Ok) ++processed;
+        bool should_delete = (res == PduHandleResult::Ok || res == PduHandleResult::NonText);
+        if (idx >= 0 && should_delete) {
             char cmd[24];
             snprintf(cmd, sizeof(cmd), "AT+CMGD=%d", idx);
             std::string ignored;

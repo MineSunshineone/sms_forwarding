@@ -1,7 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [ValidateSet('build', 'flash', 'monitor', 'reconfigure', 'clean', 'fullclean')]
+    [ValidateSet('build', 'flash', 'monitor', 'reconfigure', 'clean', 'fullclean', 'menuconfig')]
     [string]$Action = 'build',
+    [ValidateSet('esp32c3', 'esp32s3')]
+    [string]$Target = 'esp32c3',
     [string]$Port = 'COM5',
     [string]$IdfPath = $env:IDF_PATH,
     [string]$IdfToolsPath = $env:IDF_TOOLS_PATH,
@@ -11,8 +13,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$BuildDir = Join-Path $RepoRoot 'build\idf6'
-$SdkConfig = Join-Path $RepoRoot 'build\sdkconfig.idf6'
+$Suffix = if ($Target -eq 'esp32c3') { '' } else { "-$Target" }
+$BuildDir = Join-Path $RepoRoot "build\idf6$Suffix"
+$SdkConfig = Join-Path $RepoRoot "build\sdkconfig.idf6$Suffix"
 
 if ([string]::IsNullOrWhiteSpace($IdfPath)) {
     $IdfPath = 'E:\Espressif\esp-idf-v6.0.2'
@@ -37,7 +40,7 @@ if ($LASTEXITCODE -ne 0) {
     throw 'ESP-IDF patch application failed; refusing to build unpatched firmware'
 }
 
-$IdfArgs = @('-B', $BuildDir, '-D', "SDKCONFIG=$SdkConfig")
+$IdfArgs = @('-B', $BuildDir, '-D', "SDKCONFIG=$SdkConfig", '-D', "IDF_TARGET=$Target")
 
 switch ($Action) {
     'build' {
@@ -56,6 +59,9 @@ switch ($Action) {
     }
     'reconfigure' {
         idf.py @IdfArgs reconfigure
+    }
+    'menuconfig' {
+        idf.py @IdfArgs menuconfig
     }
     'clean' {
         idf.py @IdfArgs clean

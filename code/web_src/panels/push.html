@@ -72,7 +72,7 @@
       </div>
       <button type="submit" class="btn btn-primary btn-block btn-save">保存号码黑名单</button>
       </form>
-      <form action="/save" method="POST" onsubmit="serializeRules()">
+      <form action="/save" method="POST">
         <input type="hidden" name="rulesForm" value="1">
         <textarea name="forwardRules" id="forwardRulesRaw" style="display:none;">%FORWARD_RULES%</textarea>
         <div class="card">
@@ -96,6 +96,3 @@
       </div>
       </div>
     </div>
-
-
-    <!-- ===== 定时与时间 (保号 + 定时重启/心跳 + 时间设置) ===== -->

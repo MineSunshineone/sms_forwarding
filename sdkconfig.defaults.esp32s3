@@ -1,0 +1,7 @@
+# ESP32-S3 专属默认配置（随 IDF_TARGET=esp32s3 自动叠加在 sdkconfig.defaults 之后）
+# 引脚避开 S3 Strapping(GPIO0/3/45/46)、USB(GPIO19/20) 与 Flash/PSRAM(GPIO26-37)
+# 注：ESP32-S3 构建为社区适配版本，请按实际板子在 menuconfig 中确认引脚。
+CONFIG_SMS_MODEM_UART_TXD=17
+CONFIG_SMS_MODEM_UART_RXD=18
+CONFIG_SMS_MODEM_EN_PIN=16
+CONFIG_SMS_PROVISION_BUTTON_PIN=0

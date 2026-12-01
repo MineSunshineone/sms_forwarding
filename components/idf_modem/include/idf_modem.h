@@ -16,6 +16,7 @@ struct IdfModemStatus {
     uint32_t sampleRequested = 0;
     uint32_t sampleCompleted = 0;
     bool sampleRunning = false;
+    uint32_t resetSeq = 0;  // 每次模组重启流程完成递增，供调用方无竞态等待重启完成
     std::string phase = "off";
     int ceregStat = -1;
     int csq = -1;

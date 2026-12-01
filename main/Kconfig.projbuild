@@ -1,0 +1,38 @@
+menu "SMS Forwarder 硬件引脚配置"
+
+    config SMS_MODEM_UART_TXD
+        int "4G 模组 UART TXD 引脚 (ESP -> 模组 RX)"
+        default 3 if IDF_TARGET_ESP32C3
+        default 17 if IDF_TARGET_ESP32S3
+        default 3
+        help
+            ESP32 连接到 ML307R 模组 RXD 的 GPIO 编号。
+            ESP32-C3 默认 GPIO3；ESP32-S3 避开 GPIO3(JTAG Strapping)，默认 GPIO17。
+
+    config SMS_MODEM_UART_RXD
+        int "4G 模组 UART RXD 引脚 (ESP <- 模组 TX)"
+        default 4 if IDF_TARGET_ESP32C3
+        default 18 if IDF_TARGET_ESP32S3
+        default 4
+        help
+            ESP32 连接到 ML307R 模组 TXD 的 GPIO 编号。
+            ESP32-C3 默认 GPIO4；ESP32-S3 默认 GPIO18。
+
+    config SMS_MODEM_EN_PIN
+        int "4G 模组使能/供电控制引脚 (EN)"
+        default 5 if IDF_TARGET_ESP32C3
+        default 16 if IDF_TARGET_ESP32S3
+        default 5
+        help
+            控制 ML307R 模组供电开关(EN)的 GPIO 编号。
+            ESP32-C3 默认 GPIO5；ESP32-S3 默认 GPIO16。
+
+    config SMS_PROVISION_BUTTON_PIN
+        int "配网按键引脚 (长按 5 秒开启配网热点，低电平有效)"
+        default 9 if IDF_TARGET_ESP32C3
+        default 0 if IDF_TARGET_ESP32S3
+        default 9
+        help
+            通常复用板载 BOOT 按键：ESP32-C3 为 GPIO9，ESP32-S3 为 GPIO0。
+
+endmenu

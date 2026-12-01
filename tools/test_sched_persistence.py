@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-source = (root / 'components/idf_config/idf_config.cpp').read_text()
+source = (root / 'components/idf_config/idf_config.cpp').read_text(encoding='utf-8')
 start = source.index('esp_err_t idf_config_set_sched_last(')
 end = source.index('\nesp_err_t idf_config_set_net_led_enabled', start)
 function = source[start:end]
@@ -56,7 +56,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='sms-persist-') as tmp:
     cpp = Path(tmp) / 'test.cpp'
     binary = Path(tmp) / 'test'
-    cpp.write_text(fixture)
+    cpp.write_text(fixture, encoding='utf-8')
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-I' + str(root / 'components/idf_web'), str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
