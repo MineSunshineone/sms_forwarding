@@ -163,7 +163,9 @@ esim_iccid_fns = '\n\n'.join(extract_esim_fn(n) for n in [
 ])
 
 TEST_CPP = r'''
+#include <array>
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>

@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 TEST_CPP = r'''
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>

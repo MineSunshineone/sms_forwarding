@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 INBOX_TEST_CPP = r'''
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -138,6 +139,8 @@ inline esp_err_t nvs_flash_erase_partition(const char*) { return ESP_OK; }
 }
 
 NVS_STUB_CPP = r'''
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -264,6 +267,7 @@ CONFIG_TEST_CPP = r'''
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <regex.h>
