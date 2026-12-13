@@ -73,6 +73,18 @@ int uart_write_bytes(int, const void* data, size_t len)
         chunks.push_back({now + 320, "\r\nO"});
         chunks.push_back({now + 330, "K\r\n"});
     }
+    if (text == "AT+CPIN?\r\n") {
+        // 模拟部分 ML307A 固件先回 OK、随后延迟吐出 +CPIN: READY 数据行。
+        chunks.push_back({now + 10, "\r\nOK\r\n"});
+        chunks.push_back({now + 120, "\r\n+CPIN: READY\r\n"});
+    }
+    if (text == "AT+CEREG?\r\n") {
+        chunks.push_back({now + 10, "\r\nOK\r\n"});
+        chunks.push_back({now + 80, "\r\n+CEREG: 2,1\r\n"});
+    }
+    if (text == "AT+CFUN=1\r\n") {
+        chunks.push_back({now + 10, "\r\nOK\r\n"});
+    }
     return static_cast<int>(len);
 }
 // @收发函数@
@@ -110,5 +122,17 @@ int main()
     chunks.push_back({now + 10, "\r\n+CME ERROR: 10\r\n"});
     assert(idf_modem_send_at("AT+BAD", 500, response) == ESP_FAIL && locks == 0);
     assert(idf_modem_send_at("AT+SILENT", 500, response) == ESP_ERR_TIMEOUT && locks == 0);
+    // ML307A 查询命令先回 OK 再延迟返回数据行时，必须补收到完整载荷且不耗尽超时。
+    assert(idf_modem_send_at("AT+CPIN?", 1500, response) == ESP_OK && locks == 0);
+    assert(response.find("+CPIN: READY") != std::string::npos);
+    assert(idf_modem_send_at("AT+CEREG?", 1200, response) == ESP_OK && locks == 0);
+    assert(response.find("+CEREG: 2,1") != std::string::npos);
+    // 设置类命令(无载荷预期)与正常先回数据再回 OK 的查询命令都不应多等 350ms。
+    uint32_t set_start = now;
+    assert(idf_modem_send_at("AT+CFUN=1", 1500, response) == ESP_OK && locks == 0);
+    assert(now - set_start < 100);
+    uint32_t normal_start = now;
+    assert(idf_modem_send_at("AT+MCCID", 5000, response) == ESP_OK && locks == 0);
+    assert(now - normal_start < 400);
     std::cout << "modem UART regression tests passed\n";
 }

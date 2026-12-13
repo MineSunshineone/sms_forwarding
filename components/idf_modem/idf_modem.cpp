@@ -74,6 +74,7 @@ static_assert(modem_retry_delay_ms(99) == 600000UL, "补采退避上限应为 10
 static constexpr uint32_t SIGNAL_INTERVAL_WEB_MS = 10000UL;
 static constexpr uint32_t SIGNAL_DETAIL_INTERVAL_WEB_MS = 30000UL;
 static constexpr uint32_t SIM_CHECK_INTERVAL_MS = 15000UL;  // SIM 热插拔检测轮询间隔
+static constexpr uint32_t SIM_STARTUP_WAIT_MS = 8000UL;  // 启动/重启后等待 SIM 初始化稳定的窗口
 static constexpr int64_t WEB_POLL_ACTIVE_WINDOW_US = 15LL * 1000LL * 1000LL;
 static constexpr size_t URC_BUFFER_MAX = 8192;
 
@@ -98,6 +99,7 @@ static std::atomic<uint32_t> s_reset_completed_seq{0};  // 每次重启流程结
 static bool s_data_mode_retry_pending = false;
 static uint8_t s_data_mode_retry_count = 0;
 static TickType_t s_next_data_mode_retry = 0;
+static bool s_cgact_deactivate_detaches = false;  // 检测到 CGACT=0,1 导致去附着后本轮不再重复下发
 static std::atomic<int> s_logged_sms_storage_code{-1};  // -1=未知，0=MT，1=ME，2=SM
 static bool s_identity_static_attempted = false;
 static bool s_identity_network_attempted = false;
@@ -643,6 +645,56 @@ esp_err_t idf_modem_send_at(const std::string& cmd, uint32_t timeout_ms, std::st
             if (scan.size() > 32) scan.erase(0, scan.size() - 32);
         }
     }
+    // 兼容部分 ML307A 固件对查询类命令先回 OK、随后延迟吐出数据行的行为：
+    // 仅在“预期必有数据行的查询命令”已返回 OK 却尚无任何有效载荷行时短暂补收，
+    // 常规先回数据后回 OK 的 ML307R/Y 不会进入此分支(零额外耗时)。
+    if (ret == ESP_OK && !deadline.expired()) {
+        auto expects_payload = [](const std::string& command) {
+            if (command.find('?') != std::string::npos) return true;
+            static constexpr const char* kExact[] = {
+                "AT+CSQ", "AT+CESQ", "AT+CIMI", "AT+CGMM", "AT+CGMI", "AT+CGMR",
+                "AT+MCCID", "AT+ICCID", "AT+CCID", "AT+CGSN=1", "AT+GSN=1",
+            };
+            for (const char* item : kExact) {
+                if (command == item) return true;
+            }
+            return command.rfind("AT+CRSM=", 0) == 0;
+        };
+        auto has_payload_line = [&](const std::string& text) {
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t end = text.find_first_of("\r\n", pos);
+                if (end == std::string::npos) end = text.size();
+                std::string line = idf_util_trim_copy(text.substr(pos, end - pos));
+                if (!line.empty() && line != "OK" && line != "ERROR" && line != cmd &&
+                    line.rfind("+CMT:", 0) != 0 && line.rfind("+CMTI:", 0) != 0 &&
+                    line.rfind("+CLIP:", 0) != 0 && line != "RING") {
+                    return true;
+                }
+                pos = end;
+                while (pos < text.size() && (text[pos] == '\r' || text[pos] == '\n')) ++pos;
+            }
+            return false;
+        };
+        if (expects_payload(cmd) && !has_payload_line(response)) {
+            TickDeadline drain_deadline(350);
+            TickDeadline quiet_deadline(40);
+            bool got_payload = false;
+            while (!deadline.expired() && !drain_deadline.expired()) {
+                if (got_payload && quiet_deadline.expired()) break;
+                int got = uart_read_bytes(MODEM_UART, buf, sizeof(buf), pdMS_TO_TICKS(40));
+                if (got > 0) {
+                    preserve_uart_urcs(buf, static_cast<size_t>(got));
+                    size_t room = MAX_RESPONSE > response.size() ? MAX_RESPONSE - response.size() : 0;
+                    if (room > 0) response.append(reinterpret_cast<const char*>(buf), std::min<size_t>(room, got));
+                    if (has_payload_line(response)) {
+                        got_payload = true;
+                        quiet_deadline.restart(40);
+                    }
+                }
+            }
+        }
+    }
     xSemaphoreGiveRecursive(s_at_mutex);
     return ret;
 }
@@ -907,27 +959,36 @@ static std::string query_current_iccid(void)
     return iccid;
 }
 
-static std::string query_sim_state(void)
+static std::string parse_sim_state_response(bool ok, const std::string& resp)
 {
-    std::string resp;
-    if (!send_ok("AT+CPIN?", 1500, &resp)) {
-        std::string compact = resp;
-        compact.erase(std::remove_if(compact.begin(), compact.end(), [](unsigned char ch) {
-            return isspace(ch);
-        }), compact.end());
-        if (compact.find("+CMEERROR:10") != std::string::npos) return "absent";
+    std::string compact;
+    compact.reserve(resp.size());
+    for (unsigned char ch : resp) {
+        if (!isspace(ch)) compact += static_cast<char>(toupper(ch));
+    }
+    if (!ok) {
+        if (compact.find("+CMEERROR:10") != std::string::npos ||
+            compact.find("SIMNOTINSERTED") != std::string::npos) return "absent";
         return "unknown";
     }
-    std::string compact = resp;
-    compact.erase(std::remove_if(compact.begin(), compact.end(), [](unsigned char ch) {
-        return isspace(ch);
-    }), compact.end());
+    // 部分 ML307A 固件在 SIM 初始化阶段返回 +CPIN: NOT READY 或 +CPIN: NOT INSERTED；
+    // 不能落入 "other" 被误判为 sim_locked/在位，否则会卡住启动流程并误导热插拔基线。
+    if (compact.find("+CPIN:NOTINSERTED") != std::string::npos) return "absent";
+    if (compact.find("+CPIN:NOTREADY") != std::string::npos) return "unknown";
     if (compact.find("+CPIN:READY") != std::string::npos) return "ready";
     if (compact.find("+CPIN:SIMPIN2") != std::string::npos ||
         compact.find("+CPIN:SIMPUK2") != std::string::npos) return "other";
     if (compact.find("+CPIN:SIMPUK") != std::string::npos) return "puk";
     if (compact.find("+CPIN:SIMPIN") != std::string::npos) return "pin";
+    if (compact.find("+CPIN:") == std::string::npos) return "unknown";
     return "other";
+}
+
+static std::string query_sim_state(void)
+{
+    std::string resp;
+    bool ok = send_ok("AT+CPIN?", 1500, &resp);
+    return parse_sim_state_response(ok, resp);
 }
 
 static void set_sim_status(const std::string& state, bool matched, const std::string& message,
@@ -1075,6 +1136,21 @@ static bool parse_cereg(const std::string& resp, int& stat)
     }
     if (status_value < 0 || status_value > 5) return false;
     stat = static_cast<int>(status_value);
+    return true;
+}
+
+static bool parse_cfun(const std::string& resp, int& fun)
+{
+    size_t p = resp.find("+CFUN:");
+    if (p == std::string::npos) return false;
+    std::string line = line_containing(resp, p);
+    const char* token = strstr(line.c_str(), "+CFUN:");
+    if (!token) return false;
+    std::string rest = token + strlen("+CFUN:");
+    size_t comma = rest.find(',');
+    long value = -1;
+    if (!parse_long_token(rest.substr(0, comma), value) || value < 0 || value > 10) return false;
+    fun = static_cast<int>(value);
     return true;
 }
 
@@ -1801,8 +1877,26 @@ static bool apply_configured_data_mode_once(const IdfSimSettingsView& cfg, uint3
         return sample_cell_ip_once();
     }
 
+    if (s_cgact_deactivate_detaches) return true;
+    bool was_registered = idf_modem_get_status().modemReady;
     bool ok = send_ok("AT+CGACT=0,1", inactive_timeout_ms, &resp);
-    if (ok) set_status_cell_ip("");
+    if (ok) {
+        set_status_cell_ip("");
+        if (was_registered) {
+            // 部分严格遵循 3GPP LTE 的模组/固件去激活默认承载(CID=1)会直接触发 EPS 去附着；
+            // 一旦确认去激活后立即掉网，本轮不再反复下发 CGACT=0,1，并尝试恢复网络附着。
+            vTaskDelay(pdMS_TO_TICKS(500));
+            std::string reg_resp;
+            int stat = -1;
+            if (send_ok("AT+CEREG?", 1200, &reg_resp) && parse_cereg(reg_resp, stat) &&
+                stat != 1 && stat != 5) {
+                s_cgact_deactivate_detaches = true;
+                s_data_mode_retry_pending = false;
+                idf_log_line("检测到 AT+CGACT=0,1 导致网络去附着，后续跳过数据去激活并恢复附着");
+                send_ok("AT+CGATT=1", 3000);
+            }
+        }
+    }
     return ok;
 }
 
@@ -2218,8 +2312,17 @@ static void modem_power_cycle(void)
 
     set_phase("powering");
     gpio_set_level(MODEM_EN, 0);
-    vTaskDelay(pdMS_TO_TICKS(MODEM_POWERDOWN_MS));
+    vTaskDelay(pdMS_TO_TICKS(MODEM_POWERDOWN_MS - 250));
+    // 部分 ML307A 开发板未接 EN 引脚或 EN 逻辑不切断模组供电；拉低后若仍能应答 AT，
+    // 说明硬断电未生效，立即改用 AT+CFUN=1,1 软重启，避免“伪重启”后仍卡在异常状态。
+    bool still_alive = send_ok("AT", 250);
     gpio_set_level(MODEM_EN, 1);
+    if (still_alive) {
+        idf_log_line("MODEM_EN 拉低后模组仍有 AT 响应，改用 AT+CFUN=1,1 软重启");
+        send_ok("AT+CFUN=1,1", 15000);
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        return;
+    }
     vTaskDelay(pdMS_TO_TICKS(MODEM_POWERUP_MIN_MS));
 }
 
@@ -2317,18 +2420,6 @@ static bool select_sms_storage(void)
     return false;
 }
 
-// 存储选择失败待补跑标志：冷启动时 CPMS 早于 SIM 就绪执行，SIM 初始化慢的开机
-// 可能三个候选全失败(SIM busy)。注册成功意味着 SIM 必已就绪，届时补跑一次。
-// 只在 modem_task 上下文读写，无需原子量。
-static bool s_sms_storage_pending = false;
-
-static void retry_sms_storage_if_pending(void)
-{
-    if (!s_sms_storage_pending) return;
-    idf_log_line("SIM 已就绪，补跑短信存储选择");
-    s_sms_storage_pending = !select_sms_storage();
-}
-
 void idf_modem_reassert_sms_storage(void)
 {
     // 供短信任务周期性重申：模组自发复位(未被 ESP 侧察觉)后 CPMS 会回落到固件
@@ -2349,7 +2440,6 @@ static bool configure_sms_and_registration(void)
     // 统一补收路径的短信存储位置：特殊类别/启动期落盘后，+CMTI 与 CMGL/CMGR
     // 必须查看同一存储，否则兜底索引会指向另一块存储。
     bool storage_ok = select_sms_storage();
-    s_sms_storage_pending = !storage_ok;
     // 普通短信直接以 +CMT 送到 ESP32，绕过部分 eSIM/模组存储只留下末段的问题；
     // +CMTI 与 CMGL 轮询仍保留，补收启动期或特殊类别落盘的短信。
     bool cnmi_ok = send_ok("AT+CNMI=2,2,0,0,0", 1200);
@@ -2441,6 +2531,78 @@ static bool query_sim_present(void)
     return state != "absent" && state != "unknown";
 }
 
+static bool sim_state_is_locked(const std::string& state)
+{
+    return state == "pin" || state == "puk" || state == "other";
+}
+
+// 确保模组处于全功能模式(CFUN=1)：若处于 CFUN=0/4（例如冷启动射频未开或异常留在飞行模式），
+// 仅凭 AT/CPIN 可能看到卡在位但永远不会搜网注册。
+static bool ensure_modem_full_functionality(void)
+{
+    std::string resp;
+    int fun = -1;
+    if (!send_ok("AT+CFUN?", 1500, &resp) || !parse_cfun(resp, fun)) return false;
+    if (fun == 1) return true;
+    idf_logf("模组当前处于 CFUN=%d，切回全功能模式(AT+CFUN=1)", fun);
+    if (!send_ok("AT+CFUN=1", 5000)) return false;
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    return true;
+}
+
+// 软件重置 SIM 供电与射频协议栈(AT+CFUN=0 -> 1)：等价于热插拔 SIM 卡触发的重读卡与重新入网，
+// 且不依赖 MODEM_EN 硬件断电引脚，用于修复 ML307A 等模组冷启动后需热插拔 SIM 才能工作的问题。
+static bool sim_rf_soft_reset(const char* reason)
+{
+    idf_logf("执行软件 SIM/射频重置(CFUN=0->1)：%s", reason ? reason : "状态恢复");
+    send_ok("AT+CFUN=0", 5000);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    bool ok = send_ok("AT+CFUN=1", 5000);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    send_ok("ATE0", 1000);
+    send_ok("AT+CMEE=1", 1200);
+    return ok;
+}
+
+// 启动/重启后给 SIM 卡初始化留出短暂稳定窗口：AT 响应往往早于 SIM 就绪，单次 CPIN? 失败
+// 不应直接落入 30 秒退避；若冷启动始终未读到 SIM(且非锁卡)，补做一次 CFUN=0->1 软件重读卡。
+static bool wait_sim_ready_at_startup(bool allow_soft_reset)
+{
+    ensure_modem_full_functionality();
+    auto poll_once_window = []() {
+        TickDeadline deadline(SIM_STARTUP_WAIT_MS);
+        while (true) {
+            if (try_unlock_sim(false)) return true;
+            std::string state = idf_modem_get_status().simState;
+            if (sim_state_is_locked(state) || deadline.expired()) return false;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    };
+    if (poll_once_window()) return true;
+    if (!allow_soft_reset) return false;
+    if (sim_state_is_locked(idf_modem_get_status().simState)) return false;
+    sim_rf_soft_reset("开机未检测到 SIM 就绪");
+    return poll_once_window();
+}
+
+static bool wait_startup_registration(int max_checks, int& stat)
+{
+    stat = -1;
+    for (int i = 0; i < max_checks; ++i) {
+        std::string resp;
+        if (send_ok("AT+CEREG?", 1200, &resp) && parse_cereg(resp, stat)) {
+            IdfModemStatus reg_patch;
+            reg_patch.ceregStat = stat;
+            reg_patch.phase = (stat == 1 || stat == 5) ? "sampling" : "registering";
+            reg_patch.modemReady = (stat == 1 || stat == 5);
+            update_status(reg_patch);
+            if (reg_patch.modemReady) return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    return false;
+}
+
 // 重启后 AT 握手失败时置位：一旦后续任何探测发现 AT 恢复，立即补跑完整初始化
 // (ATE0/CMGF/CNMI/CEREG/CGACT)。否则模组以默认配置运行——回显开着、URC 不上报、
 // 数据连接按模组默认自动激活(产生流量费，恰是本项目要防止的)。
@@ -2482,7 +2644,7 @@ static bool handle_reset_request_if_any(void)
     patch.modemReady = false;
     patch.phase = "at_ready";
     update_status(patch);
-    if (try_unlock_sim(false)) {
+    if (wait_sim_ready_at_startup(false)) {
         configure_sms_and_registration();
         set_phase("registering");
         apply_startup_data_mode();
@@ -2505,7 +2667,7 @@ static void run_pending_reinit_if_recovered(void)
     patch.modemReady = false;
     patch.phase = "at_ready";
     update_status(patch);
-    if (try_unlock_sim(false)) {
+    if (wait_sim_ready_at_startup(false)) {
         configure_sms_and_registration();
         set_phase("registering");
         apply_startup_data_mode();
@@ -2571,39 +2733,47 @@ static void modem_task(void*)
     ESP_LOGI(TAG, "AT 已就绪");
     idf_log_line("模组 AT 已就绪");
 
-    bool sim_ready = try_unlock_sim(false);
+    bool sim_ready = wait_sim_ready_at_startup(true);
     TickType_t last_sim_unlock_check = xTaskGetTickCount();
     uint8_t sim_unlock_retry_level = 0;
+    bool sms_configured = false;
     if (sim_ready) {
-        configure_sms_and_registration();
+        sms_configured = configure_sms_and_registration();
         set_phase("registering");
         apply_startup_data_mode();
     }
 
-    int check_count = 0;
     int stat = -1;
-    while (sim_ready && check_count++ < 30) {
-        std::string resp;
-        if (send_ok("AT+CEREG?", 1200, &resp) && parse_cereg(resp, stat)) {
-            IdfModemStatus reg_patch;
-            reg_patch.ceregStat = stat;
-            reg_patch.phase = (stat == 1 || stat == 5) ? "sampling" : "registering";
-            reg_patch.modemReady = (stat == 1 || stat == 5);
-            update_status(reg_patch);
-            if (reg_patch.modemReady) break;
+    bool registered = sim_ready && wait_startup_registration(20, stat);
+    // 开机已识别到 SIM 卡但迟迟未能入网时，自动执行一次软件 SIM/射频重置(CFUN=0->1)，
+    // 等价于热插拔 SIM 卡重新初始化；恢复流程中先完成 CEREG 入网再应用 CGACT，
+    // 避免部分 ML307A 固件因冷启动读卡异常或入网前 CGACT=0,1 干扰而卡死在未注册态。
+    if (sim_ready && !registered) {
+        s_data_mode_retry_pending = false;
+        sim_rf_soft_reset("开机 SIM 已就绪但网络未注册");
+        sim_ready = wait_sim_ready_at_startup(false);
+        if (sim_ready) {
+            sms_configured = configure_sms_and_registration();
+            set_phase("registering");
+            registered = wait_startup_registration(20, stat);
+            if (registered) {
+                apply_startup_data_mode();
+                if (s_cgact_deactivate_detaches) registered = wait_startup_registration(15, stat);
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(1500));
     }
-    bool registered = (stat == 1 || stat == 5);
     bool post_register_done = false;
     TickType_t last_identity = 0;
     uint8_t identity_retry_level = 0;
+    bool sms_reconfigure_pending = !registered || !sms_configured;
     if (!sim_ready) {
         // 锁卡/无卡状态由 try_unlock_sim 写入，后台按退避间隔重查。
     } else if (!registered) {
         set_phase("failed");
     } else {
-        retry_sms_storage_if_pending();
+        // 与热插拔/重启恢复保持一致：开机在 CPIN READY 阶段下发的 CSMS/CMGF/CPMS/CNMI
+        // 可能在模组异步完成短信栈初始化时回落默认值，注册稳定后立即再重申一次。
+        sms_reconfigure_pending = !configure_sms_and_registration();
         IdfSimSettingsView cfg = idf_config_get_sim_settings_view();
         apply_operator_if_configured(cfg);
         if (cfg.dataEnabled) sample_cell_ip_once();
@@ -2623,10 +2793,11 @@ static void modem_task(void*)
     TickType_t last_cell_ip = 0;
     int health_fail_count = 0;
     int dereg_count = 0;
+    bool dereg_soft_reset_tried = false;
     TickType_t last_sim_check = 0;
-    int64_t sim_check_not_before_us = 0;  // 模组重启后给 SIM/CPIN 充分上电时间，避免误判二次拔插
+    // 冷启动后同样给 SIM/CPIN 留出稳定窗口，避免开机早期抖动被误判为运行中插拔。
+    int64_t sim_check_not_before_us = esp_timer_get_time() + 30LL * 1000LL * 1000LL;
     int sim_present = -1;  // -1=未知(仅记基线) 0=无卡 1=有卡
-    bool sms_reconfigure_pending = false;  // 换卡/掉网恢复后在注册成功点再次重申短信栈
     while (true) {
         bool reset_handled = handle_reset_request_if_any();
         run_pending_reinit_if_recovered();
@@ -2640,6 +2811,7 @@ static void modem_task(void*)
             post_register_done = false;
             health_fail_count = 0;
             dereg_count = 0;
+            dereg_soft_reset_tried = false;
             last_health = 0;
             last_cell_ip = 0;
             last_identity = 0;
@@ -2766,6 +2938,7 @@ static void modem_task(void*)
                 if (now_ready) {
                     registered = true;
                     dereg_count = 0;
+                    dereg_soft_reset_tried = false;
                     bool sms_reconfigured_now = false;
                     if (sms_reconfigure_pending) {
                         // CPIN READY 之后模组仍可能异步重建短信栈并回落默认设置；
@@ -2778,7 +2951,7 @@ static void modem_task(void*)
                         // 迟到/恢复的注册也要补跑必须的网络配置和首页基础信息。
                         // 掉网后恢复可能意味着模组自发复位过：存储选择无条件重跑，
                         // 不能只看 pending 标志(初次成功后它恒为 false)
-                        if (!sms_reconfigured_now) s_sms_storage_pending = !select_sms_storage();
+                        if (!sms_reconfigured_now && !select_sms_storage()) sms_reconfigure_pending = true;
                         IdfSimSettingsView cfg = idf_config_get_sim_settings_view();
                         apply_operator_if_configured(cfg);
                         if (cfg.dataEnabled) sample_cell_ip_once();
@@ -2799,8 +2972,22 @@ static void modem_task(void*)
                     // 重选/漫游注册过程被过早打断；已确认无卡时不做无意义的周期重启。
                     if (sim_present == 0) {
                         dereg_count = 0;
-                    } else if (++dereg_count >= 60) {
+                        dereg_soft_reset_tried = false;
+                    } else if (++dereg_count == 12 && !dereg_soft_reset_tried) {
+                        // 约 1 分钟未入网先尝试一次软件 SIM/射频重置(CFUN=0->1)，无需干等 5 分钟硬重启。
+                        dereg_soft_reset_tried = true;
+                        s_data_mode_retry_pending = false;
+                        sim_rf_soft_reset("持续未注册网络，尝试软件重置 SIM/射频");
+                        sim_ready = wait_sim_ready_at_startup(false);
+                        if (sim_ready) {
+                            configure_sms_and_registration();
+                            set_phase("registering");
+                        }
+                        sim_check_not_before_us = esp_timer_get_time() + 30LL * 1000LL * 1000LL;
+                        last_sim_check = now;
+                    } else if (dereg_count >= 60) {
                         dereg_count = 0;
+                        dereg_soft_reset_tried = false;
                         idf_log_line("模组长时间未注册网络，触发硬重启恢复");
                         s_reset_request.store(2, std::memory_order_relaxed);
                     }
@@ -2881,6 +3068,7 @@ esp_err_t idf_modem_start(const IdfConfig& config)
     cleanup_start_resources();
     s_sim_unlock_request.store(0, std::memory_order_relaxed);
     s_last_pin_attempt_key.clear();
+    s_cgact_deactivate_detaches = false;
     // eSIM 需跨多条 CCHO/CGLA/CCHC 独占 AT 通道，同任务内的单条 AT 再递归取锁。
     s_at_mutex = xSemaphoreCreateRecursiveMutex();
     s_status_mutex = xSemaphoreCreateMutex();

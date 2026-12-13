@@ -1114,6 +1114,7 @@ static void sms_task(void*)
     bool backfill_after_reassert = false;
     bool configured = false;
     bool first_backfill = true;
+    uint32_t last_reset_seq = 0;
 
     while (true) {
         std::string urc;
@@ -1129,14 +1130,28 @@ static void sms_task(void*)
         }
 
         IdfModemStatus modem = idf_modem_get_status();
-        if (modem.atReady && !configured) {
+        if (modem.resetSeq != last_reset_seq) {
+            last_reset_seq = modem.resetSeq;
+            configured = false;
+            reassert_step = 0;
+            backfill_after_reassert = false;
+            first_backfill = true;
+        }
+        // 等模组完成 SIM 就绪与网络注册后再做短信侧初次确认，避免在冷启动早期 AT 刚通时
+        // 与 modem_task 的 SIM 解锁/初始化竞争，并在任意命令未确认时立即安排重申(含 CPMS)。
+        if (modem.modemReady && !configured) {
             std::string ignored;
-            idf_modem_send_at("AT+CSMS=1", 1200, ignored);
-            idf_modem_send_at("AT+CMGF=0", 1200, ignored);
-            idf_modem_send_at("AT+CNMI=2,2,0,0,0", 1200, ignored);
+            bool csms_ok = idf_modem_send_at("AT+CSMS=1", 1200, ignored) == ESP_OK;
+            bool cmgf_ok = idf_modem_send_at("AT+CMGF=0", 1200, ignored) == ESP_OK;
+            bool cnmi_ok = idf_modem_send_at("AT+CNMI=2,2,0,0,0", 1200, ignored) == ESP_OK;
             configured = true;
             update_status(true, false);
-            idf_log_line("短信接收(PDU/存储通知)已配置");
+            if (csms_ok && cmgf_ok && cnmi_ok) {
+                idf_log_line("短信接收(PDU/存储通知)已配置");
+            } else {
+                reassert_step = 1;
+                idf_log_line("短信接收配置未完整确认，稍后自动重申");
+            }
         }
 
         if (configured && modem.modemReady) {

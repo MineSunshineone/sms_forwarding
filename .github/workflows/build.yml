@@ -28,6 +28,7 @@ jobs:
         run: |
           python tools/test_modem_refresh.py
           python tools/test_sim_credentials.py
+          python tools/test_sim_boot_recovery.py
           python tools/test_modem_uart.py
           python tools/test_cellular_http.py
           python tools/test_keepalive_config.py
