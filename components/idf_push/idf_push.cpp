@@ -585,8 +585,9 @@ static bool channel_valid(const IdfPushChannel& ch)
 
 static bool regex_search_case_insensitive(const std::string& pattern, const std::string& text)
 {
-    // Perl 风格 \d \w \s 转 POSIX 字符类；翻译逻辑与保存时校验共用(idf_config)
-    std::string posix = idf_config_translate_perl_classes(pattern);
+    // Perl 简写与 UTF-8 多字节字符类/量词转译，与保存时校验共用(idf_config)
+    std::string posix;
+    if (!idf_config_translate_regex(pattern, posix)) return false;
     regex_t re = {};
     if (regcomp(&re, posix.c_str(), REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return false;
     bool hit = regexec(&re, text.c_str(), 0, nullptr, 0) == 0;

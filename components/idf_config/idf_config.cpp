@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <vector>
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -437,66 +438,271 @@ static bool is_redacted_secret(const std::string& value)
 }
 
 // POSIX ERE 不认识 Perl 风格 \d \w \s；翻译成 POSIX 字符类后再编译。
-// 保存时校验(本文件)与运行时匹配(idf_push)共用，保证两边语义一致。
+// 返回 pos 处合法 UTF-8 字符的字节长度（非法或孤立字节按 1 处理）
+static size_t utf8_char_len(const std::string& s, size_t pos)
+{
+    if (pos >= s.size()) return 0;
+    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+    if (b0 < 0x80) return 1;
+    if ((b0 & 0xE0) == 0xC0 && b0 >= 0xC2 && pos + 1 < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+        if ((b1 & 0xC0) == 0x80) return 2;
+    } else if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+            !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0)) {
+            return 3;
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && b0 <= 0xF4 && pos + 3 < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
+        const uint8_t b3 = static_cast<uint8_t>(s[pos + 3]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+            !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90)) {
+            return 4;
+        }
+    }
+    return 1;
+}
+
+// 将用户正则转译为 newlib/POSIX ERE（单字节引擎）：
+// 1. 展开 Perl 风格 \d/\D/\w/\W/\s/\S；
+// 2. 正向字符类 [...] 中包含 UTF-8 多字节字符时，自动展开为分组交替 (a|b|...)，避免被拆成单字节误匹配；
+// 3. 字符类外单个 UTF-8 多字节字符紧跟量词 (* + ? {) 时自动加括号，避免量词仅作用于末字节；
+// 4. 显式拒绝 POSIX 字节引擎无法等价表达的 UTF-8 否定字符类（[^中文]）与非 ASCII 范围（[一-龥]）。
+bool idf_config_translate_regex(const std::string& pattern, std::string& out, std::string* error)
+{
+    out.clear();
+    out.reserve(pattern.size() + 32);
+    if (error) error->clear();
+
+    auto is_quantifier = [](char c) {
+        return c == '*' || c == '+' || c == '?' || c == '{';
+    };
+
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char ch = pattern[i];
+
+        // 1. 字符类外的转义序列
+        if (ch == '\\' && i + 1 < pattern.size()) {
+            const char next = pattern[i + 1];
+            const char* body = nullptr;
+            const char* neg = nullptr;
+            switch (next) {
+                case 'd': body = "0-9"; break;
+                case 'D': neg = "0-9"; break;
+                case 'w': body = "A-Za-z0-9_"; break;
+                case 'W': neg = "A-Za-z0-9_"; break;
+                case 's': body = " \t\r\n\f\v"; break;
+                case 'S': neg = " \t\r\n\f\v"; break;
+                default: break;
+            }
+            if (body || neg) {
+                out += '[';
+                if (neg) { out += '^'; out += neg; }
+                else out += body;
+                out += ']';
+                ++i;
+                continue;
+            }
+            const size_t next_len = utf8_char_len(pattern, i + 1);
+            if (next_len > 1) {
+                const bool quant = (i + 1 + next_len < pattern.size()) && is_quantifier(pattern[i + 1 + next_len]);
+                if (quant) out += '(';
+                out.append(pattern, i + 1, next_len);
+                if (quant) out += ')';
+                i += next_len;
+                continue;
+            }
+            out += ch;
+            out += next;
+            ++i;
+            continue;
+        }
+
+        // 2. 字符类 [...]：分离 ASCII 部分与 UTF-8 多字节字符
+        if (ch == '[') {
+            size_t j = i + 1;
+            const bool negated = (j < pattern.size() && pattern[j] == '^');
+            if (negated) ++j;
+            const size_t content_start = j;
+
+            std::string ascii_core;
+            bool has_rbracket = false;
+            bool has_caret = false;
+            bool has_hyphen = false;
+            std::vector<std::string> utf8_alts;
+            bool closed = false;
+
+            auto add_utf8_alt = [&](const std::string& tok) {
+                for (const auto& existing : utf8_alts) {
+                    if (existing == tok) return;
+                }
+                utf8_alts.push_back(tok);
+            };
+
+            while (j < pattern.size()) {
+                const char c = pattern[j];
+                if (c == ']' && j > content_start) {
+                    closed = true;
+                    break;
+                }
+                // 嵌套 POSIX 字符类 [:...:] / [=...=] / [....] 整体透传，避免其末尾 ']' 提前结束外层 '['
+                if (c == '[' && j + 1 < pattern.size() &&
+                    (pattern[j + 1] == ':' || pattern[j + 1] == '=' || pattern[j + 1] == '.')) {
+                    const char delim = pattern[j + 1];
+                    const size_t close = pattern.find(std::string(1, delim) + "]", j + 2);
+                    if (close != std::string::npos) {
+                        ascii_core.append(pattern, j, close + 2 - j);
+                        j = close + 2;
+                        continue;
+                    }
+                }
+                // 字符类内 Perl 简写 \d \w \s 展开；\D \W \S 原样保留
+                if (c == '\\' && j + 1 < pattern.size()) {
+                    const char next = pattern[j + 1];
+                    const char* body = nullptr;
+                    bool keep_pair = false;
+                    switch (next) {
+                        case 'd': body = "0-9"; break;
+                        case 'w': body = "A-Za-z0-9_"; break;
+                        case 's': body = " \t\r\n\f\v"; break;
+                        case 'D': case 'W': case 'S': keep_pair = true; break;
+                        default: break;
+                    }
+                    if (body) {
+                        ascii_core += body;
+                        j += 2;
+                        continue;
+                    }
+                    if (keep_pair) {
+                        ascii_core += c;
+                        ascii_core += next;
+                        j += 2;
+                        continue;
+                    }
+                }
+                const size_t len = utf8_char_len(pattern, j);
+                if (len > 1) {
+                    if (j + len + 1 < pattern.size() && pattern[j + len] == '-' && pattern[j + len + 1] != ']') {
+                        if (error) *error = "字符类不支持中文等非 ASCII 字符范围（如 [一-龥]），请改为列举字符或分支 (a|b)";
+                        return false;
+                    }
+                    add_utf8_alt(pattern.substr(j, len));
+                    j += len;
+                    continue;
+                }
+                // 单字节 ASCII 范围起点：c-rhs（rhs 非闭合 ']'）
+                if (j + 2 < pattern.size() && pattern[j + 1] == '-' && pattern[j + 2] != ']') {
+                    if (utf8_char_len(pattern, j + 2) > 1) {
+                        if (error) *error = "字符类不支持中文等非 ASCII 字符范围（如 [一-龥]），请改为列举字符或分支 (a|b)";
+                        return false;
+                    }
+                    const char rhs = pattern[j + 2];
+                    if (c == '^' && ascii_core.empty() && !has_rbracket) {
+                        // 避免 '^' 落在重构后 [...] 首位被误判为否定字符类
+                        if (static_cast<unsigned char>(rhs) < static_cast<unsigned char>('^')) {
+                            if (error) *error = "字符类范围无效";
+                            return false;
+                        }
+                        has_caret = true;
+                        if (rhs > '^') {
+                            ascii_core += '_';
+                            ascii_core += '-';
+                            ascii_core += rhs;
+                        }
+                    } else {
+                        ascii_core += c;
+                        ascii_core += '-';
+                        ascii_core += rhs;
+                    }
+                    j += 3;
+                    continue;
+                }
+                if (c == ']' && j == content_start) has_rbracket = true;
+                else if (c == '^') has_caret = true;
+                else if (c == '-') has_hyphen = true;
+                else ascii_core += c;
+                ++j;
+            }
+
+            // 未闭合 '[' 原样保留，交由 regcomp 返回标准语法错误
+            if (!closed) {
+                out.append(pattern, i, pattern.size() - i);
+                break;
+            }
+
+            if (utf8_alts.empty()) {
+                out += '[';
+                if (negated) out += '^';
+                if (has_rbracket) out += ']';
+                out += ascii_core;
+                if (has_caret) out += '^';
+                if (has_hyphen) out += '-';
+                out += ']';
+                i = j;
+                continue;
+            }
+
+            if (negated) {
+                if (error) *error = "否定字符类 [^...] 不支持中文等非 ASCII 字符";
+                return false;
+            }
+
+            const bool has_ascii = has_rbracket || !ascii_core.empty() || has_caret || has_hyphen;
+            out += '(';
+            bool first_alt = true;
+            if (has_ascii) {
+                if (!has_rbracket && ascii_core.empty() && has_caret && !has_hyphen) {
+                    // 仅剩单个字面 '^' 时不可写成 [^]，改用转义字面量
+                    out += "\\^";
+                } else {
+                    out += '[';
+                    if (has_rbracket) out += ']';
+                    if (ascii_core.empty() && !has_rbracket && has_caret && has_hyphen) {
+                        // 仅剩 '^' 和 '-' 时先放 '-'，避免 '^' 位于首位
+                        out += "-^";
+                    } else {
+                        out += ascii_core;
+                        if (has_caret) out += '^';
+                        if (has_hyphen) out += '-';
+                    }
+                    out += ']';
+                }
+                first_alt = false;
+            }
+            for (const auto& alt : utf8_alts) {
+                if (!first_alt) out += '|';
+                out += alt;
+                first_alt = false;
+            }
+            out += ')';
+            i = j;
+            continue;
+        }
+
+        // 3. 字符类外的多字节 UTF-8 字符：若紧跟量词则自动加括号，确保量词作用于完整字符
+        const size_t len = utf8_char_len(pattern, i);
+        if (len > 1) {
+            const bool quant = (i + len < pattern.size()) && is_quantifier(pattern[i + len]);
+            if (quant) out += '(';
+            out.append(pattern, i, len);
+            if (quant) out += ')';
+            i += len - 1;
+            continue;
+        }
+
+        out += ch;
+    }
+    return true;
+}
+
+// 兼容旧调用；保存时校验(本文件)与运行时匹配(idf_push)优先调用 idf_config_translate_regex。
 std::string idf_config_translate_perl_classes(const std::string& pattern)
 {
     std::string out;
-    out.reserve(pattern.size() + 16);
-    bool in_bracket = false;
-    size_t bracket_start = 0;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        char ch = pattern[i];
-        if (ch == '[' && !in_bracket) {
-            in_bracket = true;
-            bracket_start = i;
-            out += ch;
-            continue;
-        }
-        if (in_bracket) {
-            // 嵌套 POSIX 字符类 [:...:] / [=...=] / [....] 整体透传，避免其末尾 ']' 提前结束外层 '['
-            if (ch == '[' && i + 1 < pattern.size() &&
-                (pattern[i + 1] == ':' || pattern[i + 1] == '=' || pattern[i + 1] == '.')) {
-                char delim = pattern[i + 1];
-                size_t close = pattern.find(std::string(1, delim) + "]", i + 2);
-                if (close != std::string::npos) {
-                    out.append(pattern, i, close + 2 - i);
-                    i = close + 1;
-                    continue;
-                }
-            }
-            // '[' 后的首字符(或 '[^' 后的首字符)为 ']' 时表示字面量 ']'，不结束字符类
-            bool literal_close = (i == bracket_start + 1) ||
-                                 (i == bracket_start + 2 && pattern[bracket_start + 1] == '^');
-            if (ch == ']' && !literal_close) {
-                in_bracket = false;
-                out += ch;
-                continue;
-            }
-        }
-        if (ch != '\\' || i + 1 >= pattern.size()) { out += ch; continue; }
-        char next = pattern[i + 1];
-        const char* body = nullptr;
-        const char* neg = nullptr;
-        switch (next) {
-            case 'd': body = "0-9"; break;
-            case 'D': neg = "0-9"; break;
-            case 'w': body = "A-Za-z0-9_"; break;
-            case 'W': neg = "A-Za-z0-9_"; break;
-            case 's': body = " \t\r\n\f\v"; break;
-            case 'S': neg = " \t\r\n\f\v"; break;
-            default: out += ch; out += next; ++i; continue;
-        }
-        if (in_bracket) {
-            if (body) { out += body; ++i; }
-            else { out += ch; out += next; ++i; }
-        } else {
-            out += '[';
-            if (neg) { out += '^'; out += neg; }
-            else out += body;
-            out += ']';
-            ++i;
-        }
-    }
+    if (!idf_config_translate_regex(pattern, out, nullptr)) return pattern;
     return out;
 }
 
@@ -522,7 +728,12 @@ esp_err_t idf_config_validate_forward_rules(const std::string& rules, std::strin
         if (enabled == "0" || pat.empty() || type == "kw") continue;
         if (type != "from" && type != "re") continue;
 
-        std::string posix = idf_config_translate_perl_classes(pat);
+        std::string posix;
+        std::string trans_err;
+        if (!idf_config_translate_regex(pat, posix, &trans_err)) {
+            if (message) *message = "第 " + std::to_string(line_no) + " 行正则不支持: " + trans_err;
+            return ESP_ERR_INVALID_ARG;
+        }
         regex_t re = {};
         int rc = regcomp(&re, posix.c_str(), REG_EXTENDED | REG_ICASE | REG_NOSUB);
         if (rc != 0) {
@@ -1722,7 +1933,12 @@ bool idf_config_validate_sched_task(const IdfSchedTask& t, std::string* message)
     for (const auto* pattern : {&t.replySender, &t.replyBody}) {
         if (pattern->empty()) continue;
         regex_t compiled;
-        std::string translated = idf_config_translate_perl_classes(*pattern);
+        std::string translated;
+        std::string trans_err;
+        if (!idf_config_translate_regex(*pattern, translated, &trans_err)) {
+            if (message) *message = "回复正则不支持: " + trans_err;
+            return false;
+        }
         if (regcomp(&compiled, translated.c_str(), REG_EXTENDED | REG_NOSUB) != 0)
             return fail("回复正则格式无效（使用 POSIX 扩展语法）");
         regfree(&compiled);

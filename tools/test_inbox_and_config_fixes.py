@@ -258,7 +258,8 @@ cfg_fns = '\n\n'.join(extract_cfg_fn(n) for n in [
     'channel_default_name', 'is_blank', 'bool_from_text',
     'parse_int_strict', 'parse_u32_strict',
     'import_int_field', 'import_u8_field', 'import_u32_field',
-    'is_redacted_secret', 'idf_config_translate_perl_classes',
+    'is_redacted_secret', 'utf8_char_len', 'idf_config_translate_regex',
+    'idf_config_translate_perl_classes',
     'apply_import_key',
 ])
 
@@ -272,10 +273,21 @@ CONFIG_TEST_CPP = r'''
 #include <cstdlib>
 #include <regex.h>
 #include <string>
+#include <vector>
 
 #include "idf_config.h"
 
 // @配置函数@
+
+static bool posix_match(const std::string& pattern, const std::string& text, int flags = REG_EXTENDED | REG_ICASE | REG_NOSUB) {
+    std::string posix;
+    assert(idf_config_translate_regex(pattern, posix));
+    regex_t re = {};
+    assert(regcomp(&re, posix.c_str(), flags) == 0);
+    bool hit = regexec(&re, text.c_str(), 0, nullptr, 0) == 0;
+    regfree(&re);
+    return hit;
+}
 
 int main() {
     // 嵌套 POSIX 字符类不应提前关闭外层 '['，后续 \d 应展开为 0-9 而非 [0-9]
@@ -289,6 +301,91 @@ int main() {
     // '[]\d]' 中紧跟 '[' 的 ']' 是字面量，不提前结束字符类
     std::string p2 = idf_config_translate_perl_classes("[]\\d]");
     assert(p2 == "[]0-9]");
+
+    // Issue #30 回归：UTF-8 中文字符类必须展开为多字节分支，避免按单字节误命中普通中文短信
+    const std::string issue30_pat = "[师班课辅教育].*[师班课辅教育].*(咨询|收费|预约|试听|回复|拒收)";
+    const std::string issue30_sms =
+        "【费用提醒】尊敬的客户，您的本月实时费用已超过往期实际消费的5倍，请您关注号码消费情况。"
+        "如有疑问，请拨打10086进行咨询。如需查询话费账单，可点击 https://dx.10086.cn/A/LwqUHA "
+        "直达中国移动APP查看。【中国移动】";
+    // 验证未转译时 C locale POSIX 引擎确实会按字节误命中（复现 Issue #30 根因）
+    assert(regcomp(&re, issue30_pat.c_str(), REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0);
+    assert(regexec(&re, issue30_sms.c_str(), 0, nullptr, 0) == 0);
+    regfree(&re);
+    // 经转译后不再误命中，但仍能准确命中真实教培广告短信
+    std::string translated;
+    std::string err;
+    assert(idf_config_translate_regex(issue30_pat, translated, &err));
+    assert(translated == "(师|班|课|辅|教|育).*(师|班|课|辅|教|育).*(咨询|收费|预约|试听|回复|拒收)");
+    assert(posix_match(issue30_pat, issue30_sms) == false);
+    assert(posix_match(issue30_pat, "秋季辅导班开课啦，欢迎来电咨询试听") == true);
+
+    // 混合 ASCII + 中文字符类、特殊字符位置与转义处理
+    assert(idf_config_translate_regex("[0-9元块]+", translated, &err));
+    assert(translated == "([0-9]|元|块)+");
+    assert(posix_match("^[0-9元块]+$", "100元") == true);
+    assert(posix_match("^[0-9元块]+$", "费用") == false);
+
+    assert(idf_config_translate_regex("[师^]", translated, &err));
+    assert(translated == "(\\^|师)");
+    assert(posix_match("^[师^]$", "^") == true);
+    assert(posix_match("^[师^]$", "师") == true);
+    assert(posix_match("^[师^]$", "费") == false);
+
+    assert(idf_config_translate_regex("[师^a]", translated, &err));
+    assert(translated == "([a^]|师)");
+    assert(posix_match("^[师^a]$", "A") == true);
+    assert(posix_match("^[师^a]$", "^") == true);
+    assert(posix_match("^[师^a]$", "师") == true);
+    assert(posix_match("^[师^a]$", "费") == false);
+
+    assert(idf_config_translate_regex("[师-]", translated, &err));
+    assert(translated == "([-]|师)");
+    assert(posix_match("^[师-]$", "-") == true);
+    assert(posix_match("^[师-]$", "师") == true);
+
+    assert(idf_config_translate_regex("[]师]", translated, &err));
+    assert(translated == "([]]|师)");
+    assert(posix_match("^[]师]$", "]") == true);
+    assert(posix_match("^[]师]$", "师") == true);
+
+    assert(idf_config_translate_regex("[师师班]", translated, &err));
+    assert(translated == "(师|班)");
+
+    assert(idf_config_translate_regex("\\[师班\\]", translated, &err));
+    assert(translated == "\\[师班\\]");
+    assert(posix_match("\\[师班\\]", "[师班]") == true);
+    assert(posix_match("\\[师班\\]", "师") == false);
+
+    assert(idf_config_translate_regex("\\\\[师班]", translated, &err));
+    assert(translated == "\\\\(师|班)");
+    assert(posix_match("\\\\[师班]", "\\师") == true);
+
+    // 字符类外多字节 UTF-8 字符紧跟量词时自动加括号
+    assert(idf_config_translate_regex("中国?", translated, &err));
+    assert(translated == "中(国)?");
+    assert(posix_match("^中国?$", "中") == true);
+    assert(posix_match("^中国?$", "中国") == true);
+    assert(posix_match("^中国?$", "中国国") == false);
+
+    assert(idf_config_translate_regex("育{2}", translated, &err));
+    assert(translated == "(育){2}");
+    assert(posix_match("^育{2}$", "育育") == true);
+    assert(posix_match("^育{2}$", "育") == false);
+
+    // 显式拒绝 POSIX 字节引擎无法等价表达的 UTF-8 否定字符类和非 ASCII 范围
+    assert(idf_config_translate_regex("[^师班]", translated, &err) == false);
+    assert(!err.empty());
+    assert(idf_config_translate_regex("[一-龥]", translated, &err) == false);
+    assert(!err.empty());
+    assert(idf_config_translate_regex("[a-师]", translated, &err) == false);
+    assert(!err.empty());
+    assert(idf_config_translate_regex("[师-z]", translated, &err) == false);
+    assert(!err.empty());
+
+    // 未闭合 '[' 仍交给 regcomp 报错
+    assert(idf_config_translate_regex("[师班", translated, &err) == true);
+    assert(regcomp(&re, translated.c_str(), REG_EXTENDED | REG_NOSUB) != 0);
 
     // apply_import_key：未知键、__REDACTED__ 与超长溢出数字 push 键均应返回 false 且不触发 UB
     IdfConfig cfg;

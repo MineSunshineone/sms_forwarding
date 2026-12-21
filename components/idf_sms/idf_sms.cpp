@@ -1527,8 +1527,14 @@ bool idf_sms_reply_check_begin(const std::string& sender_pattern, const std::str
 {
     if (!s_status_mutex) return false;
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
-    bool ok = s_reply_check.begin(idf_config_translate_perl_classes(sender_pattern),
-                                  idf_config_translate_perl_classes(body_pattern));
+    std::string translated_sender;
+    std::string translated_body;
+    if ((!sender_pattern.empty() && !idf_config_translate_regex(sender_pattern, translated_sender)) ||
+        (!body_pattern.empty() && !idf_config_translate_regex(body_pattern, translated_body))) {
+        xSemaphoreGive(s_status_mutex);
+        return false;
+    }
+    bool ok = s_reply_check.begin(translated_sender, translated_body);
     xSemaphoreGive(s_status_mutex);
     return ok;
 }
